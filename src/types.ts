@@ -17,7 +17,10 @@ export interface Usuario {
   id_usuario: string;
   nombre_usuario: string;
   nombre_completo: string;
-  contrasena: string; // Plaintext for simulation login ease
+  // Solo existe mientras la base no tenga instalada la protección de claves
+  // (supabase/setup.sql). Con ella activa la contraseña vive cifrada en el
+  // servidor y nunca llega al navegador.
+  contrasena?: string;
   rol: UserRole;
   estado_cuenta: AccountStatus;
   fecha_creacion: string;

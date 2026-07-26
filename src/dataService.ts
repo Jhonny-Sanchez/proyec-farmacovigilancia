@@ -39,39 +39,198 @@ export async function fetchErrores(): Promise<RegistroError[] | null> {
   return data as RegistroError[];
 }
 
-// Guardar un nuevo registro de error
-export async function insertError(nuevoError: RegistroError) {
-  const { error } = await supabase.from('registros_error').insert([nuevoError]);
-  if (error) reportarErrorSync('No se pudo guardar el registro en el servidor.', error);
-}
+// (No existe un "insertError" suelto a propósito: crear un expediente pasa
+// siempre por crearRegistroConIdUnico, que confirma con la base el código
+// asignado. El insert "a ciegas" era justamente lo que permitía anunciar un
+// guardado que nunca llegaba al servidor.)
 
 // Actualizar un registro existente (cambios de estado, documentos, etc.)
+//
+// IMPORTANTE: PostgREST NO devuelve error cuando el UPDATE no encuentra
+// ninguna fila. Por eso se pide de vuelta la fila afectada: si no llega
+// ninguna, el registro no existe en el servidor (quedó solo en este equipo)
+// y el usuario debe enterarse en pantalla.
 export async function updateError(id: string, camposActualizados: Partial<RegistroError>) {
-  const { error } = await supabase
+  const { data, error } = await supabase
     .from('registros_error')
     .update(camposActualizados)
-    .eq('id_registro', id);
+    .eq('id_registro', id)
+    .select('id_registro');
 
-  if (error) reportarErrorSync('No se pudo actualizar el registro en el servidor.', error);
+  if (error) {
+    reportarErrorSync('No se pudo actualizar el registro en el servidor.', error);
+    return;
+  }
+  if (!data || data.length === 0) {
+    reportarErrorSync(
+      `El registro ${id} no existe en la base de datos del servidor, así que el cambio no quedó guardado allí.`,
+      new Error('UPDATE sin filas afectadas')
+    );
+  }
+}
+
+// Igual que updateError pero devuelve si el cambio quedó realmente guardado,
+// para que quien llama pueda mostrar éxito o error con certeza.
+export async function actualizarRegistroVerificado(
+  id: string,
+  campos: Partial<RegistroError>
+): Promise<{ ok: boolean; mensaje?: string }> {
+  const { data, error } = await supabase
+    .from('registros_error')
+    .update(campos)
+    .eq('id_registro', id)
+    .select('id_registro');
+
+  if (error) {
+    console.error('Error al actualizar registro:', error);
+    return { ok: false, mensaje: error.message };
+  }
+  if (!data || data.length === 0) {
+    return {
+      ok: false,
+      mensaje: `El registro ${id} ya no existe en la base de datos del servidor.`,
+    };
+  }
+  return { ok: true };
+}
+
+// ¿Existe este registro en el servidor? Se usa antes de subir archivos, para
+// no dejar PDF huérfanos apuntando a un expediente que la base no tiene.
+export async function existeRegistro(id: string): Promise<boolean> {
+  const { data, error } = await supabase
+    .from('registros_error')
+    .select('id_registro')
+    .eq('id_registro', id)
+    .maybeSingle();
+  if (error) return false;
+  return data !== null;
+}
+
+// ============ RESERVA DE ID (ANTICOLISIÓN) ============
+
+// Código de PostgreSQL para violación de clave única (unique_violation).
+const CLAVE_DUPLICADA = '23505';
+
+const PREFIJO_ID = 'ERR-2026-';
+const CONSECUTIVO_INICIAL = 129;
+
+function componerId(numero: number): string {
+  return `${PREFIJO_ID}${String(numero).padStart(6, '0')}`;
+}
+
+function numeroDeId(id: string): number | null {
+  const m = id.match(/ERR-\d+-(\d+)/);
+  return m ? parseInt(m[1], 10) : null;
+}
+
+// Consecutivo siguiente según lo que hay REALMENTE en el servidor (no según
+// la copia local, que puede estar desactualizada frente a otros equipos).
+async function siguienteConsecutivoServidor(): Promise<number> {
+  const { data, error } = await supabase
+    .from('registros_error')
+    .select('id_registro')
+    .order('id_registro', { ascending: false })
+    .limit(1);
+
+  if (error || !data || data.length === 0) return CONSECUTIVO_INICIAL;
+  const num = numeroDeId(data[0].id_registro);
+  return num === null ? CONSECUTIVO_INICIAL : num + 1;
+}
+
+const MAX_INTENTOS_ID = 50;
+
+// Crea el registro en Supabase ANTES de subir ningún PDF y devuelve el ID que
+// la base aceptó de verdad.
+//
+// Este es el arreglo de fondo del problema "los documentos quedan solo
+// locales": el ID ya no se calcula con la lista local (dos personas
+// registrando a la vez generaban el mismo consecutivo, el segundo INSERT era
+// rechazado por clave duplicada y el expediente se perdía con sus PDF
+// huérfanos en Storage). Ahora la base de datos es la que adjudica el ID: si
+// choca, se reintenta con el siguiente hasta que uno entra.
+export async function crearRegistroConIdUnico(
+  registro: Omit<RegistroError, 'id_registro'>
+): Promise<{ ok: boolean; idAsignado?: string; mensaje?: string }> {
+  let consecutivo = await siguienteConsecutivoServidor();
+
+  for (let intento = 0; intento < MAX_INTENTOS_ID; intento++) {
+    const idCandidato = componerId(consecutivo);
+    const { data, error } = await supabase
+      .from('registros_error')
+      .insert([{ ...registro, id_registro: idCandidato }])
+      .select('id_registro');
+
+    if (!error && data && data.length > 0) {
+      return { ok: true, idAsignado: data[0].id_registro };
+    }
+    if (error && error.code === CLAVE_DUPLICADA) {
+      consecutivo++; // otro equipo se adelantó con ese consecutivo
+      continue;
+    }
+    console.error('Error al crear el registro:', error);
+    return {
+      ok: false,
+      mensaje: error?.message || 'La base de datos no confirmó la creación del registro.',
+    };
+  }
+
+  return {
+    ok: false,
+    mensaje: 'No fue posible obtener un código de registro libre. Intente nuevamente en unos segundos.',
+  };
+}
+
+// Eliminar definitivamente un registro (solo Administrador).
+// Requiere la política RLS "registros_delete" (ver supabase/setup.sql).
+export async function deleteRegistro(id: string): Promise<{ ok: boolean; mensaje?: string }> {
+  const { data, error } = await supabase
+    .from('registros_error')
+    .delete()
+    .eq('id_registro', id)
+    .select('id_registro');
+
+  if (error) {
+    console.error('Error al eliminar el registro:', error);
+    return { ok: false, mensaje: error.message };
+  }
+  if (!data || data.length === 0) {
+    return { ok: false, mensaje: `El registro ${id} ya no existe en la base de datos.` };
+  }
+  return { ok: true };
 }
 
 // ============ USUARIOS ============
 
+// Columnas de la cuenta que la aplicación necesita. Se piden por nombre y NO
+// con "*" a propósito: cuando la base tiene aplicada la protección de claves,
+// la contraseña deja de ser legible y un "select *" fallaría.
+const COLUMNAS_USUARIO =
+  'id_usuario,nombre_usuario,nombre_completo,rol,estado_cuenta,fecha_creacion,creado_por';
+
 export async function fetchUsuarios(): Promise<Usuario[]> {
+  const seguro = await soportaClavesSeguras();
+  const columnas = seguro ? COLUMNAS_USUARIO : `${COLUMNAS_USUARIO},contrasena`;
+
   const { data, error } = await supabase
     .from('usuarios')
-    .select('*')
+    .select(columnas)
     .order('fecha_creacion', { ascending: true });
 
   if (error) {
     console.error('Error al leer usuarios:', error);
     return [];
   }
-  return data as Usuario[];
+  return data as unknown as Usuario[];
 }
 
 export async function insertUsuario(nuevoUsuario: Usuario) {
-  const { error } = await supabase.from('usuarios').insert([nuevoUsuario]);
+  const seguro = await soportaClavesSeguras();
+  // En modo seguro la contraseña nunca viaja como columna: se establece
+  // aparte, cifrada por la base de datos (ver establecerClaveComoAdmin).
+  const { contrasena, ...sinClave } = nuevoUsuario;
+  const fila = seguro ? sinClave : nuevoUsuario;
+
+  const { error } = await supabase.from('usuarios').insert([fila]);
   if (error) reportarErrorSync('No se pudo guardar la cuenta de usuario en el servidor.', error);
 }
 
@@ -98,6 +257,137 @@ export async function seedUsuarios(iniciales: Usuario[]) {
     .from('usuarios')
     .upsert(iniciales, { onConflict: 'id_usuario', ignoreDuplicates: true });
   if (error) console.error('Error al sembrar usuarios iniciales:', error);
+}
+
+// ============ SEGURIDAD DE CONTRASEÑAS ============
+//
+// Diseño original: la contraseña se guardaba en texto plano en la tabla
+// `usuarios` y la app la leía para compararla en el navegador. Como la clave
+// pública viaja en el paquete de la aplicación, cualquiera podía descargar
+// las contraseñas de todo el personal.
+//
+// Diseño actual: la base guarda solo el resumen criptográfico (bcrypt), la
+// columna deja de ser legible y la comprobación ocurre dentro del servidor
+// mediante las funciones de supabase/setup.sql.
+//
+// Mientras ese script no se haya ejecutado, la aplicación detecta que las
+// funciones no existen y sigue operando con el método anterior, para no dejar
+// a nadie fuera del sistema durante la transición.
+
+let soporteClaves: Promise<boolean> | null = null;
+
+// Código de PostgREST cuando la función invocada no existe todavía.
+const FUNCION_INEXISTENTE = 'PGRST202';
+
+export function soportaClavesSeguras(): Promise<boolean> {
+  if (!soporteClaves) {
+    soporteClaves = Promise.resolve(
+      supabase.rpc('verificar_credenciales', { p_usuario: '', p_clave: '' })
+    )
+      .then(({ error }) => !(error && error.code === FUNCION_INEXISTENTE))
+      .catch(() => false);
+  }
+  return soporteClaves;
+}
+
+// Comprueba usuario y contraseña contra el servidor. Devuelve `soportado:
+// false` cuando la base aún no tiene la protección instalada, para que la
+// aplicación recurra al método anterior.
+export async function verificarCredenciales(
+  nombreUsuario: string,
+  clave: string
+): Promise<{ soportado: boolean; usuario: Usuario | null }> {
+  if (!(await soportaClavesSeguras())) return { soportado: false, usuario: null };
+
+  const { data, error } = await supabase.rpc('verificar_credenciales', {
+    p_usuario: nombreUsuario,
+    p_clave: clave,
+  });
+
+  if (error) {
+    console.error('Error al verificar credenciales:', error);
+    return { soportado: true, usuario: null };
+  }
+  const filas = (data as Usuario[]) || [];
+  return { soportado: true, usuario: filas.length > 0 ? filas[0] : null };
+}
+
+// Cambio de la contraseña propia: exige la contraseña actual.
+export async function cambiarClavePropia(
+  nombreUsuario: string,
+  claveActual: string,
+  claveNueva: string
+): Promise<{ soportado: boolean; ok: boolean; mensaje?: string }> {
+  if (!(await soportaClavesSeguras())) return { soportado: false, ok: false };
+
+  const { data, error } = await supabase.rpc('cambiar_clave_propia', {
+    p_usuario: nombreUsuario,
+    p_clave_actual: claveActual,
+    p_clave_nueva: claveNueva,
+  });
+
+  if (error) {
+    console.error('Error al cambiar la contraseña:', error);
+    return { soportado: true, ok: false, mensaje: error.message };
+  }
+  if (!data) {
+    return { soportado: true, ok: false, mensaje: 'La contraseña actual no es correcta.' };
+  }
+  return { soportado: true, ok: true };
+}
+
+// Contraseña inicial de una cuenta recién creada. La base solo la acepta
+// mientras la cuenta no tenga contraseña: nunca puede pisar una existente.
+export async function establecerClaveInicial(
+  idUsuario: string,
+  clave: string
+): Promise<boolean> {
+  if (!(await soportaClavesSeguras())) return false;
+
+  const { data, error } = await supabase.rpc('establecer_clave_inicial', {
+    p_id_usuario: idUsuario,
+    p_clave: clave,
+  });
+
+  if (error || !data) {
+    reportarErrorSync(
+      'La cuenta se creó pero no se pudo establecer su contraseña inicial. Restablézcala desde Usuarios Sistema.',
+      error || new Error('La base de datos rechazó la contraseña inicial')
+    );
+    return false;
+  }
+  return true;
+}
+
+// Asignación de contraseña a otra cuenta: el Administrador se identifica con
+// su propia contraseña, que la base verifica antes de aceptar el cambio.
+export async function establecerClaveComoAdmin(
+  adminUsuario: string,
+  adminClave: string,
+  idObjetivo: string,
+  claveNueva: string
+): Promise<{ soportado: boolean; ok: boolean; mensaje?: string }> {
+  if (!(await soportaClavesSeguras())) return { soportado: false, ok: false };
+
+  const { data, error } = await supabase.rpc('establecer_clave_admin', {
+    p_admin_usuario: adminUsuario,
+    p_admin_clave: adminClave,
+    p_id_objetivo: idObjetivo,
+    p_clave_nueva: claveNueva,
+  });
+
+  if (error) {
+    console.error('Error al establecer la contraseña:', error);
+    return { soportado: true, ok: false, mensaje: error.message };
+  }
+  if (!data) {
+    return {
+      soportado: true,
+      ok: false,
+      mensaje: 'La base de datos no aceptó el cambio: verifique su propia contraseña de administrador.',
+    };
+  }
+  return { soportado: true, ok: true };
 }
 
 // ============ PROGRAMACIÓN DE CITAS ============
@@ -352,6 +642,84 @@ export async function limpiarPdfsVencidos(): Promise<void> {
   }
 }
 
+// ============ RECUPERACIÓN DE EXPEDIENTES NO SINCRONIZADOS ============
+
+export interface RegistroRecuperado {
+  idOriginal: string;
+  idNuevo: string;
+  paciente: string;
+}
+
+// Red de seguridad: expedientes que quedaron guardados SOLO en este equipo.
+//
+// Ocurría cuando dos personas registraban al mismo tiempo: ambas generaban el
+// mismo código, la base rechazaba el segundo por clave duplicada y ese
+// expediente sobrevivía únicamente en el respaldo local del navegador (sus
+// PDF sí habían subido, pero sin dueño en la base).
+//
+// Reglas de prudencia, para no duplicar historia clínica:
+//   - Si el servidor ya tiene CUALQUIER registro de esa misma cédula, no se
+//     toca nada (el paciente ya está en el sistema; la app nunca crea dos
+//     expedientes para la misma persona, los actualiza).
+//   - El expediente se reingresa con un código nuevo adjudicado por la base y
+//     sus PDF se copian a la carpeta de ese código nuevo. Si alguna copia
+//     falla, se conserva la ruta original: el archivo sigue siendo legible.
+export async function recuperarRegistrosLocales(
+  respaldoLocal: RegistroError[],
+  enServidor: RegistroError[]
+): Promise<RegistroRecuperado[]> {
+  const cedulasEnServidor = new Set(enServidor.map((r) => (r.numero_documento || '').trim()));
+  const recuperados: RegistroRecuperado[] = [];
+
+  for (const local of respaldoLocal) {
+    const cedula = (local.numero_documento || '').trim();
+    if (!cedula || cedulasEnServidor.has(cedula)) continue;
+
+    const { historia_clinica, politerapia_monoterapia, formula_medica, consentimiento_informado,
+            resultados_laboratorio, resultados_imagenes, autorizacion_eps, otros_documentos,
+            id_registro: idOriginal, ...datos } = local;
+
+    // 1. La base adjudica un código libre y confirma la creación.
+    const creacion = await crearRegistroConIdUnico({
+      ...datos,
+      historia_clinica: [],
+      politerapia_monoterapia: [],
+      formula_medica: [],
+      consentimiento_informado: [],
+      resultados_laboratorio: [],
+      resultados_imagenes: [],
+      autorizacion_eps: [],
+      otros_documentos: [],
+    });
+    if (!creacion.ok || !creacion.idAsignado) continue;
+    const idNuevo = creacion.idAsignado;
+    cedulasEnServidor.add(cedula);
+
+    // 2. Los PDF se reubican bajo el código nuevo.
+    const campos: Partial<Record<CategoriaDoc, DocumentoAdjunto[]>> = {};
+    for (const cat of CATEGORIAS_DOCUMENTOS) {
+      const docs = (local[cat] as DocumentoAdjunto[]) || [];
+      campos[cat] = await Promise.all(
+        docs.map(async (d) => {
+          if (!d.url || !d.url.startsWith(`${idOriginal}/`)) return d;
+          const destino = `${idNuevo}/${d.url.slice(idOriginal.length + 1)}`;
+          const copiado = await copiarPDF(d.url, destino);
+          return copiado ? { ...d, url: destino } : d;
+        })
+      );
+    }
+    await actualizarRegistroVerificado(idNuevo, campos);
+
+    recuperados.push({
+      idOriginal,
+      idNuevo,
+      paciente: `${local.nombre_paciente} ${local.apellidos_paciente}`.trim(),
+    });
+  }
+
+  return recuperados;
+}
+
 // ============ PROTOCOLOS ONCOLÓGICOS ============
 
 // Devuelve null si la lectura falla y [] solo cuando el catálogo está vacío
@@ -417,6 +785,31 @@ export async function subirPDF(file: File, idRegistro: string, tipo: string): Pr
     return null;
   }
   return ruta; // Devolvemos la ruta para guardarla en la base de datos
+}
+
+// Copiar un PDF dentro del bucket (se usa al recuperar expedientes que
+// quedaron sin guardar y hay que reubicar bajo un código nuevo).
+export async function copiarPDF(origen: string, destino: string): Promise<boolean> {
+  const { error } = await supabase.storage.from('documentos').copy(origen, destino);
+  if (error) {
+    console.error('Error al copiar PDF:', origen, error);
+    return false;
+  }
+  return true;
+}
+
+// Eliminar del bucket los PDF de un registro ya borrado de la base.
+// La política RLS "docs_delete_huerfanos" solo lo permite cuando el registro
+// dueño de la carpeta ya no existe: primero se borra la fila, luego los
+// archivos. Devuelve cuántos archivos se eliminaron.
+export async function eliminarPDFs(rutas: string[]): Promise<number> {
+  if (rutas.length === 0) return 0;
+  const { data, error } = await supabase.storage.from('documentos').remove(rutas);
+  if (error) {
+    console.error('Error al eliminar PDFs del almacenamiento:', error);
+    return 0;
+  }
+  return data ? data.length : 0;
 }
 
 // Obtener un enlace temporal seguro (firmado) para ver/descargar un PDF

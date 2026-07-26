@@ -9,7 +9,11 @@ import { KeyRound, X, CheckCircle2, AlertTriangle, Eye, EyeOff } from 'lucide-re
 
 interface CambiarClaveModalProps {
   currentUser: Usuario;
-  onChangePassword: (nuevaClave: string) => void;
+  // Verifica la contraseña actual contra el servidor y aplica la nueva.
+  onChangePassword: (
+    claveActual: string,
+    nuevaClave: string
+  ) => Promise<{ ok: boolean; mensaje?: string }>;
   onClose: () => void;
 }
 
@@ -27,17 +31,14 @@ export default function CambiarClaveModal({
   const [error, setError] = useState('');
   const [exito, setExito] = useState(false);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const [guardando, setGuardando] = useState(false);
+
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
 
     if (!claveActual || !claveNueva || !claveConfirmacion) {
       setError('Por favor complete todos los campos.');
-      return;
-    }
-
-    if (claveActual !== currentUser.contrasena) {
-      setError('La contraseña actual es incorrecta.');
       return;
     }
 
@@ -56,9 +57,19 @@ export default function CambiarClaveModal({
       return;
     }
 
-    onChangePassword(claveNueva);
-    setExito(true);
-    setTimeout(() => onClose(), 1800);
+    // La contraseña actual la comprueba el servidor: aquí ya no se conoce.
+    setGuardando(true);
+    try {
+      const resultado = await onChangePassword(claveActual, claveNueva);
+      if (!resultado.ok) {
+        setError(resultado.mensaje || 'No se pudo cambiar la contraseña.');
+        return;
+      }
+      setExito(true);
+      setTimeout(() => onClose(), 1800);
+    } finally {
+      setGuardando(false);
+    }
   };
 
   const inputClass =
@@ -164,10 +175,11 @@ export default function CambiarClaveModal({
               <button
                 type="submit"
                 id="submit-password-change-btn"
-                className="flex-1 py-2 bg-[#3B82F6] hover:bg-blue-600 text-xs font-bold text-white rounded-lg transition shadow-md flex items-center justify-center gap-1.5"
+                disabled={guardando}
+                className="flex-1 py-2 bg-[#3B82F6] hover:bg-blue-600 disabled:opacity-60 disabled:cursor-not-allowed text-xs font-bold text-white rounded-lg transition shadow-md flex items-center justify-center gap-1.5"
               >
                 <KeyRound className="w-3.5 h-3.5" />
-                Guardar Contraseña
+                {guardando ? 'Guardando…' : 'Guardar Contraseña'}
               </button>
             </div>
           </form>

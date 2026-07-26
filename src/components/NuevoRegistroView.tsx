@@ -13,7 +13,12 @@ import {
   DocumentoAdjunto,
   ErrorStatus,
 } from '../types';
-import { subirPDF } from '../dataService';
+import {
+  subirPDF,
+  crearRegistroConIdUnico,
+  actualizarRegistroVerificado,
+  existeRegistro,
+} from '../dataService';
 import { 
   ClipboardList, 
   CheckCircle, 
@@ -48,8 +53,12 @@ export default function NuevoRegistroView({
   onNavigate,
   medicos = MEDICOS_CATALOG,
 }: NuevoRegistroViewProps) {
-  // Generate next automatic ID
+  // Código de seguimiento. Lo que se ve aquí es una PREVISIÓN: el código
+  // definitivo lo adjudica la base de datos al guardar, porque si dos
+  // personas registran a la vez el consecutivo calculado en cada equipo sería
+  // el mismo. El que quede asignado se muestra en el mensaje de éxito.
   const [nextId, setNextId] = useState('');
+  const [idAsignado, setIdAsignado] = useState('');
 
   useEffect(() => {
     let maxNum = 128;
@@ -304,6 +313,16 @@ export default function NuevoRegistroView({
           const idReg = existing.id_registro;
           const ctx = 'Cargado durante la actualización de ciclo.';
 
+          // Antes de subir nada se confirma que el expediente sigue existiendo
+          // en el servidor: así ningún PDF acaba en la nube apuntando a un
+          // registro que la base no tiene.
+          if (!(await existeRegistro(idReg))) {
+            setErrorMsg(
+              `El expediente ${idReg} ya no existe en la base de datos del servidor, así que no es posible anexarle documentos. Actualice la página y verifique el expediente del paciente.`
+            );
+            return;
+          }
+
           const newHC = await construirDocs(idReg, 'historia_clinica', hcFile, hcFileName, hcNotes, 'DOC-HC', '1.4 MB', ctx);
           const newPM = await construirDocs(idReg, 'politerapia_monoterapia', pmFile, pmFileName, pmNotes, 'DOC-PM', '0.8 MB', ctx);
           const newFM = await construirDocs(idReg, 'formula_medica', fmFile, fmFileName, fmNotes, 'DOC-FM', '1.1 MB', ctx);
@@ -343,21 +362,19 @@ export default function NuevoRegistroView({
           setSuccess(true);
         }
       } else {
-        const idReg = nextId;
         const ctx = 'Cargado durante el registro inicial.';
 
-        const docsHC = await construirDocs(idReg, 'historia_clinica', hcFile, hcFileName, hcNotes, 'DOC-HC', '1.4 MB', ctx);
-        const docsPM = await construirDocs(idReg, 'politerapia_monoterapia', pmFile, pmFileName, pmNotes, 'DOC-PM', '0.8 MB', ctx);
-        const docsFM = await construirDocs(idReg, 'formula_medica', fmFile, fmFileName, fmNotes, 'DOC-FM', '1.1 MB', ctx);
-        const docsCI = await construirDocs(idReg, 'consentimiento_informado', ciFile, ciFileName, ciNotes, 'DOC-CI', '2.0 MB', ctx);
-        const docsLAB = await construirDocs(idReg, 'resultados_laboratorio', labFile, labFileName, labNotes, 'DOC-LAB', '1.0 MB', ctx);
-        const docsIMG = await construirDocs(idReg, 'resultados_imagenes', imgFile, imgFileName, imgNotes, 'DOC-IMG', '1.0 MB', ctx);
-        const docsEPS = await construirDocs(idReg, 'autorizacion_eps', epsFile, epsFileName, epsNotes, 'DOC-EPS', '0.5 MB', ctx);
-        const docsOTROS = await construirDocs(idReg, 'otros_documentos', otrosFile, otrosFileName, otrosNotes, 'DOC-OTROS', '0.5 MB', ctx);
-
-        // Create registry object
-        const newRecord: RegistroError = {
-          id_registro: nextId,
+        // PASO 1: la BASE DE DATOS adjudica el código y confirma la creación
+        // del expediente ANTES de subir un solo archivo.
+        //
+        // Este orden es el arreglo de fondo del problema de "los PDF quedan
+        // solo en el equipo": antes el código se calculaba con la lista local,
+        // se subían los archivos y al final se intentaba guardar; si otra
+        // persona había usado ese mismo código, la base rechazaba el
+        // expediente completo y este sobrevivía únicamente en el navegador,
+        // con sus PDF sueltos en la nube. Ahora, si el código está ocupado, la
+        // base entrega el siguiente libre y nada se pierde.
+        const creacion = await crearRegistroConIdUnico({
           fecha_registro: sysDate,
           hora_registro: sysTime,
           usuario_registro: currentUser.nombre_usuario,
@@ -382,6 +399,35 @@ export default function NuevoRegistroView({
           numero_celular: numeroCelular.trim(),
           celular_contacto_adicional_1: celularContactoAdicional1.trim() || undefined,
           celular_contacto_adicional_2: celularContactoAdicional2.trim() || undefined,
+          historia_clinica: [],
+          politerapia_monoterapia: [],
+          formula_medica: [],
+          consentimiento_informado: [],
+          resultados_laboratorio: [],
+          resultados_imagenes: [],
+          autorizacion_eps: [],
+          otros_documentos: [],
+        });
+
+        if (!creacion.ok || !creacion.idAsignado) {
+          setErrorMsg(
+            `No fue posible crear el registro en la base de datos, así que NO se guardó nada y no se subió ningún documento. ${creacion.mensaje || ''} Verifique su conexión e intente nuevamente.`
+          );
+          return;
+        }
+        const idReg = creacion.idAsignado;
+
+        // PASO 2: ya con un código propio y confirmado, se suben los PDF.
+        const docsHC = await construirDocs(idReg, 'historia_clinica', hcFile, hcFileName, hcNotes, 'DOC-HC', '1.4 MB', ctx);
+        const docsPM = await construirDocs(idReg, 'politerapia_monoterapia', pmFile, pmFileName, pmNotes, 'DOC-PM', '0.8 MB', ctx);
+        const docsFM = await construirDocs(idReg, 'formula_medica', fmFile, fmFileName, fmNotes, 'DOC-FM', '1.1 MB', ctx);
+        const docsCI = await construirDocs(idReg, 'consentimiento_informado', ciFile, ciFileName, ciNotes, 'DOC-CI', '2.0 MB', ctx);
+        const docsLAB = await construirDocs(idReg, 'resultados_laboratorio', labFile, labFileName, labNotes, 'DOC-LAB', '1.0 MB', ctx);
+        const docsIMG = await construirDocs(idReg, 'resultados_imagenes', imgFile, imgFileName, imgNotes, 'DOC-IMG', '1.0 MB', ctx);
+        const docsEPS = await construirDocs(idReg, 'autorizacion_eps', epsFile, epsFileName, epsNotes, 'DOC-EPS', '0.5 MB', ctx);
+        const docsOTROS = await construirDocs(idReg, 'otros_documentos', otrosFile, otrosFileName, otrosNotes, 'DOC-OTROS', '0.5 MB', ctx);
+
+        const documentos = {
           historia_clinica: docsHC,
           politerapia_monoterapia: docsPM,
           formula_medica: docsFM,
@@ -392,6 +438,45 @@ export default function NuevoRegistroView({
           otros_documentos: docsOTROS,
         };
 
+        // PASO 3: se anexan los documentos al expediente y la base confirma.
+        const anexo = await actualizarRegistroVerificado(idReg, documentos);
+        if (!anexo.ok) {
+          setErrorMsg(
+            `El registro ${idReg} SÍ quedó creado, pero sus documentos no se pudieron anexar (${anexo.mensaje || 'error del servidor'}). Ábralo en Registros y adjúntelos con "Adjuntar Corrección / Soporte".`
+          );
+          return;
+        }
+
+        const newRecord: RegistroError = {
+          id_registro: idReg,
+          fecha_registro: sysDate,
+          hora_registro: sysTime,
+          usuario_registro: currentUser.nombre_usuario,
+          nombre_paciente: nombre.trim(),
+          apellidos_paciente: apellidos.trim(),
+          numero_documento: documento.trim(),
+          eps,
+          medico,
+          tipo_error: '',
+          origen_formula: origen,
+          observaciones: observaciones.trim() || undefined,
+          estado_actual: 'ENTREGADO_QF',
+          historial_estados: [
+            {
+              estado: 'ENTREGADO_QF',
+              fecha: sysDate,
+              hora: sysTime,
+              usuario: currentUser.nombre_usuario,
+            },
+          ],
+          telefono_fijo: telefonoFijo.trim() || undefined,
+          numero_celular: numeroCelular.trim(),
+          celular_contacto_adicional_1: celularContactoAdicional1.trim() || undefined,
+          celular_contacto_adicional_2: celularContactoAdicional2.trim() || undefined,
+          ...documentos,
+        };
+
+        setIdAsignado(idReg);
         onAddError(newRecord);
         setSuccess(true);
       }
@@ -432,7 +517,11 @@ export default function NuevoRegistroView({
       }, 2000);
     } catch (err) {
       console.error('Error al guardar:', err);
-      setErrorMsg('Ocurrió un error al subir los documentos. Intente nuevamente.');
+      setErrorMsg(
+        err instanceof Error
+          ? `${err.message} No se completó el guardado: revise el expediente en Registros antes de volver a intentarlo.`
+          : 'Ocurrió un error al subir los documentos. Intente nuevamente.'
+      );
     } finally {
       setUploading(false);
     }
@@ -495,7 +584,7 @@ export default function NuevoRegistroView({
                 <p className="text-[10px] text-emerald-400/80">
                   {isUpdatingExisting 
                     ? 'Se han anexado los nuevos soportes PDF al expediente existente.'
-                    : `Código de Seguimiento: ${nextId}. Redirigiendo a la lista...`}
+                    : `Código de Seguimiento asignado por el servidor: ${idAsignado}. Redirigiendo a la lista...`}
                 </p>
               </div>
             </div>
@@ -1192,8 +1281,11 @@ export default function NuevoRegistroView({
             </h4>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-y-2.5 gap-x-4 text-xs font-mono text-gray-400">
               <div>
-                <span className="block text-[10px] text-gray-500 font-sans">ID Interno:</span>
+                <span className="block text-[10px] text-gray-500 font-sans">ID Interno (previsto):</span>
                 <span className="text-[#22D3EE] font-bold">{nextId || 'Generando...'}</span>
+                <span className="block text-[9px] text-gray-500 font-sans leading-tight">
+                  El definitivo lo asigna el servidor al guardar
+                </span>
               </div>
               <div>
                 <span className="block text-[10px] text-gray-500 font-sans">Fecha Registro:</span>

@@ -172,19 +172,23 @@ begin
   end loop;
 end $$;
 
--- ---- registros_error: leer, crear y actualizar. PROHIBIDO borrar. ----
+-- ---- registros_error: leer, crear, actualizar y eliminar. ----
+-- La eliminación es una atribución exclusiva del Administrador dentro de la
+-- aplicación (retirar expedientes creados por error o duplicados). Queda
+-- siempre registrada en audit_logs, que es inmutable.
 create policy "registros_select" on registros_error for select to anon, authenticated using (true);
 create policy "registros_insert" on registros_error for insert to anon, authenticated with check (true);
 create policy "registros_update" on registros_error for update to anon, authenticated using (true) with check (true);
--- (sin política de delete: nadie puede borrar registros con la clave pública)
+create policy "registros_delete" on registros_error for delete to anon, authenticated using (true);
 
 -- ---- usuarios: leer, crear, actualizar y eliminar (gestión del Administrador
--- desde la app: bajas de personal retirado). La cuenta principal 'admin'
--- queda protegida: la base de datos rechaza su eliminación siempre. ----
+-- desde la app: bajas de personal retirado). La cuenta principal queda
+-- protegida por su identificador USR-001, no por su nombre de usuario: así
+-- el Administrador puede renombrarla sin perder esa protección. ----
 create policy "usuarios_select" on usuarios for select to anon, authenticated using (true);
 create policy "usuarios_insert" on usuarios for insert to anon, authenticated with check (true);
 create policy "usuarios_update" on usuarios for update to anon, authenticated using (true) with check (true);
-create policy "usuarios_delete" on usuarios for delete to anon, authenticated using (nombre_usuario <> 'admin');
+create policy "usuarios_delete" on usuarios for delete to anon, authenticated using (id_usuario <> 'USR-001');
 
 -- ---- programaciones_citas: operación completa (la app permite eliminar citas). ----
 create policy "prog_select" on programaciones_citas for select to anon, authenticated using (true);
@@ -215,6 +219,179 @@ create policy "protocolos_select" on protocolos for select to anon, authenticate
 create policy "protocolos_insert" on protocolos for insert to anon, authenticated with check (true);
 create policy "protocolos_delete" on protocolos for delete to anon, authenticated using (true);
 
+-- ============ 2b. PROTECCIÓN DE CONTRASEÑAS ============
+-- ANTES: la contraseña se guardaba en texto plano y la aplicación la leía
+-- para compararla en el navegador. Como la clave pública viaja dentro del
+-- paquete de la aplicación, cualquiera podía descargar las contraseñas de
+-- todo el personal con una sola petición.
+--
+-- AHORA: la base guarda únicamente el resumen criptográfico (bcrypt), la
+-- columna no se puede leer desde la aplicación y la comprobación ocurre
+-- dentro del servidor. La aplicación detecta sola si este bloque ya se
+-- ejecutó; mientras no lo esté, sigue funcionando con el método anterior.
+
+create extension if not exists pgcrypto with schema extensions;
+
+alter table usuarios add column if not exists contrasena_hash text;
+
+-- Conversión de las contraseñas existentes (solo mientras exista la columna
+-- en texto plano). Nadie pierde el acceso: siguen siendo las mismas claves.
+do $$
+begin
+  if exists (
+    select 1 from information_schema.columns
+    where table_schema = 'public' and table_name = 'usuarios' and column_name = 'contrasena'
+  ) then
+    execute $sql$
+      update usuarios
+         set contrasena_hash = extensions.crypt(contrasena, extensions.gen_salt('bf', 10))
+       where contrasena_hash is null and contrasena is not null
+    $sql$;
+  end if;
+end $$;
+
+-- Comprobar usuario y contraseña. Devuelve la cuenta (sin datos secretos)
+-- solo si la contraseña coincide. Con parámetros vacíos no devuelve nada:
+-- la aplicación la usa así para saber si esta protección ya está instalada.
+create or replace function public.verificar_credenciales(p_usuario text, p_clave text)
+returns table (
+  id_usuario text,
+  nombre_usuario text,
+  nombre_completo text,
+  rol text,
+  estado_cuenta text,
+  fecha_creacion text,
+  creado_por text
+)
+language sql
+stable
+security definer
+set search_path = public, extensions
+as $$
+  select u.id_usuario, u.nombre_usuario, u.nombre_completo, u.rol,
+         u.estado_cuenta, u.fecha_creacion, u.creado_por
+    from public.usuarios u
+   where coalesce(p_usuario, '') <> ''
+     and coalesce(p_clave, '') <> ''
+     and lower(u.nombre_usuario) = lower(btrim(p_usuario))
+     and u.contrasena_hash is not null
+     and u.contrasena_hash = extensions.crypt(p_clave, u.contrasena_hash);
+$$;
+
+-- Cambio de la contraseña propia: exige acertar la contraseña actual.
+create or replace function public.cambiar_clave_propia(
+  p_usuario text, p_clave_actual text, p_clave_nueva text
+) returns boolean
+language plpgsql
+security definer
+set search_path = public, extensions
+as $$
+declare
+  v_id text;
+begin
+  if length(coalesce(p_clave_nueva, '')) < 6 then
+    return false;
+  end if;
+
+  select u.id_usuario into v_id
+    from public.usuarios u
+   where lower(u.nombre_usuario) = lower(btrim(p_usuario))
+     and u.estado_cuenta = 'Activo'
+     and u.contrasena_hash is not null
+     and u.contrasena_hash = extensions.crypt(p_clave_actual, u.contrasena_hash);
+
+  if v_id is null then
+    return false;
+  end if;
+
+  update public.usuarios
+     set contrasena_hash = extensions.crypt(p_clave_nueva, extensions.gen_salt('bf', 10))
+   where id_usuario = v_id;
+  return true;
+end $$;
+
+-- Contraseña inicial de una cuenta recién creada. Solo funciona cuando la
+-- cuenta todavía no tiene contraseña: nunca puede sobrescribir una existente.
+create or replace function public.establecer_clave_inicial(
+  p_id_usuario text, p_clave text
+) returns boolean
+language plpgsql
+security definer
+set search_path = public, extensions
+as $$
+begin
+  if length(coalesce(p_clave, '')) < 6 then
+    return false;
+  end if;
+
+  update public.usuarios
+     set contrasena_hash = extensions.crypt(p_clave, extensions.gen_salt('bf', 10))
+   where id_usuario = p_id_usuario
+     and contrasena_hash is null;
+  return found;
+end $$;
+
+-- Restablecimiento de la contraseña de OTRA cuenta. El Administrador debe
+-- identificarse con su propia contraseña, que la base verifica aquí dentro.
+create or replace function public.establecer_clave_admin(
+  p_admin_usuario text, p_admin_clave text, p_id_objetivo text, p_clave_nueva text
+) returns boolean
+language plpgsql
+security definer
+set search_path = public, extensions
+as $$
+declare
+  v_admin boolean;
+begin
+  if length(coalesce(p_clave_nueva, '')) < 6 then
+    return false;
+  end if;
+
+  select true into v_admin
+    from public.usuarios u
+   where lower(u.nombre_usuario) = lower(btrim(p_admin_usuario))
+     and u.rol = 'Administrador'
+     and u.estado_cuenta = 'Activo'
+     and u.contrasena_hash is not null
+     and u.contrasena_hash = extensions.crypt(p_admin_clave, u.contrasena_hash);
+
+  if v_admin is not true then
+    return false;
+  end if;
+
+  update public.usuarios
+     set contrasena_hash = extensions.crypt(p_clave_nueva, extensions.gen_salt('bf', 10))
+   where id_usuario = p_id_objetivo;
+  return found;
+end $$;
+
+revoke all on function public.verificar_credenciales(text, text) from public;
+revoke all on function public.cambiar_clave_propia(text, text, text) from public;
+revoke all on function public.establecer_clave_inicial(text, text) from public;
+revoke all on function public.establecer_clave_admin(text, text, text, text) from public;
+grant execute on function public.verificar_credenciales(text, text) to anon, authenticated;
+grant execute on function public.cambiar_clave_propia(text, text, text) to anon, authenticated;
+grant execute on function public.establecer_clave_inicial(text, text) to anon, authenticated;
+grant execute on function public.establecer_clave_admin(text, text, text, text) to anon, authenticated;
+
+-- La columna en texto plano ya no hace falta: las claves viven cifradas.
+alter table usuarios drop column if exists contrasena;
+
+-- Permisos por COLUMNA: el resumen de la contraseña deja de ser legible y
+-- deja de ser escribible directamente. Solo las funciones de arriba pueden
+-- tocarlo. (Hay que retirar primero el permiso de tabla completa, porque
+-- ese permiso abarca todas las columnas.)
+revoke select, insert, update on public.usuarios from anon, authenticated;
+grant select (id_usuario, nombre_usuario, nombre_completo, rol, estado_cuenta,
+              fecha_creacion, creado_por, creado_en)
+  on public.usuarios to anon, authenticated;
+grant insert (id_usuario, nombre_usuario, nombre_completo, rol, estado_cuenta,
+              fecha_creacion, creado_por)
+  on public.usuarios to anon, authenticated;
+grant update (nombre_usuario, nombre_completo, rol, estado_cuenta)
+  on public.usuarios to anon, authenticated;
+grant delete on public.usuarios to anon, authenticated;
+
 -- ============ VERIFICACIÓN ============
 -- Al terminar debe mostrar rls_activo = true en las 8 tablas.
 select tablename as tabla, rowsecurity as rls_activo
@@ -223,6 +400,11 @@ where schemaname = 'public'
   and tablename in ('registros_error','usuarios','programaciones_citas',
                     'volumenes_formulas','audit_logs','medicos','tipos_error','protocolos')
 order by tablename;
+
+-- Todas las cuentas deben quedar con clave_cifrada = true.
+select nombre_usuario, rol, estado_cuenta, (contrasena_hash is not null) as clave_cifrada
+from usuarios
+order by fecha_creacion;
 
 -- ============ 3. STORAGE (bucket "documentos") ============
 -- Subir y leer ya están permitidos; el borrado general sigue bloqueado.
@@ -248,5 +430,22 @@ using (
             (r.historial_estados -> -1 ->> 'fecha')::date,
             r.creado_en::date
           ) < (now() - interval '4 months')::date
+  )
+);
+
+-- BORRADO DE EXPEDIENTES: cuando el Administrador elimina un registro, sus
+-- PDF quedan sin dueño y esta política permite retirarlos del bucket. La
+-- condición es deliberadamente estricta —la carpeta no debe corresponder a
+-- ningún registro vivo—, así que mientras un expediente exista sus
+-- documentos son imposibles de borrar. También sirve para limpiar los
+-- archivos huérfanos que dejó el fallo de códigos duplicados.
+drop policy if exists "docs_delete_huerfanos" on storage.objects;
+create policy "docs_delete_huerfanos" on storage.objects for delete to anon, authenticated
+using (
+  bucket_id = 'documentos'
+  and not exists (
+    select 1
+    from public.registros_error r
+    where r.id_registro = (storage.foldername(name))[1]
   )
 );

@@ -4,8 +4,15 @@
  */
 import {
   fetchErrores,
-  insertError,
   updateError,
+  deleteRegistro,
+  eliminarPDFs,
+  recuperarRegistrosLocales,
+  verificarCredenciales,
+  cambiarClavePropia,
+  establecerClaveInicial,
+  establecerClaveComoAdmin,
+  soportaClavesSeguras,
   fetchUsuarios,
   insertUsuario,
   updateUsuario,
@@ -46,10 +53,23 @@ import {
   AccountStatus,
   ProgramacionCita,
   ProtocoloOncologico,
+  DocumentoAdjunto,
   MEDICOS_CATALOG,
   TIPOS_DE_ERROR_CATALOG,
 } from './types';
 import { INITIAL_USERS } from './initialData';
+
+// Categorías documentales de un expediente (las ocho carpetas de PDF).
+const CATEGORIAS_DOC = [
+  'historia_clinica',
+  'politerapia_monoterapia',
+  'formula_medica',
+  'consentimiento_informado',
+  'resultados_laboratorio',
+  'resultados_imagenes',
+  'autorizacion_eps',
+  'otros_documentos',
+] as const;
 
 // Vistas con carga diferida (code splitting): cada módulo se descarga solo
 // cuando el usuario navega hacia él, reduciendo el JS inicial de la app.
@@ -88,6 +108,7 @@ import {
   BookOpen,
   Calendar,
   KeyRound,
+  CheckCircle2,
 } from 'lucide-react';
 
 // Esqueleto de carga mostrado mientras se descarga el módulo de cada vista
@@ -106,18 +127,40 @@ function PageLoader() {
   );
 }
 
-// Avisos flotantes: sincronización inicial con Supabase y errores de guardado
+// Avisos flotantes: sincronización inicial con Supabase, errores de guardado
+// y expedientes recuperados del respaldo local.
 function SyncStatus({
   sincronizando,
   syncError,
+  avisoRecuperacion,
   onDismiss,
+  onDismissRecuperacion,
 }: {
   sincronizando: boolean;
   syncError: string | null;
+  avisoRecuperacion: string | null;
   onDismiss: () => void;
+  onDismissRecuperacion: () => void;
 }) {
   return (
     <>
+      {avisoRecuperacion && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 flex items-start gap-2.5 bg-[#0F1D26] border border-emerald-500/40 rounded-xl px-4 py-3 text-xs text-emerald-200 shadow-2xl max-w-md"
+        >
+          <CheckCircle2 className="w-4 h-4 flex-shrink-0 mt-0.5" aria-hidden="true" />
+          <span>{avisoRecuperacion}</span>
+          <button
+            onClick={onDismissRecuperacion}
+            aria-label="Cerrar aviso de recuperación"
+            className="text-emerald-400 hover:text-white transition flex-shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
       {sincronizando && (
         <div
           role="status"
@@ -220,6 +263,12 @@ export default function App() {
   // Estado de carga inicial (visible) y último error de sincronización
   const [sincronizando, setSincronizando] = useState(true);
   const [syncError, setSyncError] = useState<string | null>(null);
+  const [avisoRecuperacion, setAvisoRecuperacion] = useState<string | null>(null);
+
+  // Contraseña de la sesión, SOLO en memoria (nunca en localStorage). La base
+  // la exige para que un Administrador pueda restablecer la clave de otra
+  // cuenta: así ese permiso se apoya en la identidad de quien lo ejerce.
+  const [claveSesion, setClaveSesion] = useState<string | null>(null);
 
   // Cuando una escritura en Supabase falla, dataService lo notifica aquí
   // para mostrarle al usuario un aviso en pantalla (antes moría en consola).
@@ -298,8 +347,38 @@ export default function App() {
     const cargaErrores = limpiarPdfsVencidos()
       .catch(() => undefined) // la limpieza nunca debe impedir la carga de registros
       .then(() => fetchErrores())
-      .then((data) => {
-        if (data) setErrors(data);
+      .then(async (data) => {
+        if (!data) return; // falló la lectura: se conserva el respaldo local
+        setErrors(data);
+
+        // RED DE SEGURIDAD: expedientes que quedaron guardados solo en este
+        // equipo (el fallo de códigos duplicados los dejaba fuera de la base
+        // sin avisar). Se reingresan con un código nuevo y sus PDF se
+        // reubican. Si el paciente ya está en el servidor no se toca nada.
+        const respaldo = localStorage.getItem('onco_errors');
+        if (!respaldo) return;
+        let locales: RegistroError[] = [];
+        try {
+          locales = JSON.parse(respaldo);
+        } catch {
+          return;
+        }
+        const recuperados = await recuperarRegistrosLocales(locales, data);
+        if (recuperados.length === 0) return;
+
+        const alDia = await fetchErrores();
+        if (alDia) setErrors(alDia);
+        for (const r of recuperados) {
+          addAuditLog(
+            'Recuperación de Expediente',
+            `Se recuperó el expediente de ${r.paciente}, que había quedado guardado únicamente en este equipo por un código duplicado (${r.idOriginal}). Quedó registrado en la base de datos con el código ${r.idNuevo} junto con sus documentos.`
+          );
+        }
+        setAvisoRecuperacion(
+          `Se recuperaron ${recuperados.length} expediente(s) que habían quedado guardados solo en este equipo: ${recuperados
+            .map((r) => `${r.paciente} → ${r.idNuevo}`)
+            .join(', ')}. Ya están en la base de datos.`
+        );
       });
     // Las cuentas base solo se siembran cuando la tabla está VACÍA (primera
     // instalación). Así, los usuarios eliminados por el Administrador no
@@ -437,7 +516,12 @@ export default function App() {
   };
 
   // 3. Authenticate user
-  const handleLogin = (e: React.FormEvent) => {
+  //
+  // La comprobación la hace la BASE DE DATOS (función verificar_credenciales):
+  // la contraseña ya no viaja al navegador ni se compara aquí. Mientras el
+  // script supabase/setup.sql no esté aplicado, la función no existe y se
+  // recurre al método anterior para que nadie quede fuera del sistema.
+  const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoginError('');
 
@@ -446,12 +530,15 @@ export default function App() {
       return;
     }
 
-    // Match simulated user accounts
-    const matched = users.find(
-      (u) =>
-        u.nombre_usuario.toLowerCase() === loginUser.trim().toLowerCase() &&
-        u.contrasena === loginPass
-    );
+    const remoto = await verificarCredenciales(loginUser.trim(), loginPass);
+
+    const matched = remoto.soportado
+      ? remoto.usuario
+      : users.find(
+          (u) =>
+            u.nombre_usuario.toLowerCase() === loginUser.trim().toLowerCase() &&
+            u.contrasena === loginPass
+        ) || null;
 
     if (!matched) {
       setLoginError('Nombre de usuario o contraseña incorrectos.');
@@ -464,6 +551,7 @@ export default function App() {
     }
 
     // Success login
+    setClaveSesion(loginPass);
     setCurrentUser(matched);
     setActivePage('dashboard');
     setSelectedError(null);
@@ -492,15 +580,19 @@ export default function App() {
     if (currentUser) {
       addAuditLog('Sesión Cerrada', `El usuario ${currentUser.nombre_usuario} cerró sesión voluntariamente.`);
     }
+    setClaveSesion(null);
     setCurrentUser(null);
     setActivePage('dashboard');
     setSelectedError(null);
   };
 
-  // Add error from New Record form
+  // Alta de un expediente que la BASE DE DATOS YA CONFIRMÓ.
+  // El formulario de Nuevo Registro es quien lo crea en el servidor (allí se
+  // adjudica el código definitivo y se anexan los PDF); aquí solo se refleja
+  // en pantalla y se deja el asiento de auditoría. Antes esta función hacía
+  // el insert "a ciegas" y por eso podía anunciar un éxito que nunca ocurrió.
   const handleAddError = (newError: RegistroError) => {
   setErrors((prev) => [newError, ...prev]);
-  insertError(newError);
   addAuditLog('Reporte de Error', `Registró con éxito el error ${newError.id_registro} de ${newError.nombre_paciente} ${newError.apellidos_paciente}.`);
 };
 
@@ -548,11 +640,169 @@ export default function App() {
   }
 };
 
-  // Create new user account (Admin only)
-  const handleAddUser = (newUser: Usuario) => {
-    setUsers((prev) => [...prev, newUser]);
-    insertUsuario(newUser);
+  // Eliminar definitivamente un expediente (SOLO Administrador).
+  //
+  // Orden deliberado: primero se deja el asiento de auditoría con todos los
+  // datos del expediente (audit_logs es inmutable, así que la huella de lo
+  // eliminado sobrevive), luego se borra la fila y por último sus PDF del
+  // almacenamiento —la política del bucket solo permite retirar archivos que
+  // ya no pertenecen a ningún registro—.
+  const handleDeleteError = async (
+    id: string,
+    motivo: string
+  ): Promise<{ ok: boolean; mensaje?: string }> => {
+    if (!currentUser || currentUser.rol !== 'Administrador') {
+      return { ok: false, mensaje: 'Solo un Administrador puede eliminar expedientes.' };
+    }
+    const target = errors.find((e) => e.id_registro === id);
+    if (!target) return { ok: false, mensaje: 'El expediente ya no existe.' };
+
+    const rutas = CATEGORIAS_DOC.flatMap((cat) =>
+      ((target[cat] as DocumentoAdjunto[]) || []).map((d) => d.url).filter((u): u is string => !!u)
+    );
+
+    addAuditLog(
+      'Eliminación de Expediente',
+      `Eliminó definitivamente el expediente ${id} del paciente ${target.nombre_paciente} ${target.apellidos_paciente} (C.C. ${target.numero_documento}, EPS ${target.eps}, médico ${target.medico}), registrado el ${target.fecha_registro} por ${target.usuario_registro} y en estado ${target.estado_actual}, junto con sus ${rutas.length} documento(s) PDF. Motivo indicado: ${motivo}`
+    );
+
+    const borrado = await deleteRegistro(id);
+    if (!borrado.ok) {
+      addAuditLog(
+        'Eliminación de Expediente',
+        `El intento de eliminar el expediente ${id} no prosperó: ${borrado.mensaje || 'error del servidor'}. El expediente sigue en el sistema.`
+      );
+      return { ok: false, mensaje: borrado.mensaje };
+    }
+
+    const eliminados = await eliminarPDFs(rutas);
+    if (rutas.length > 0 && eliminados < rutas.length) {
+      addAuditLog(
+        'Eliminación de Expediente',
+        `Del expediente ${id} se retiraron ${eliminados} de ${rutas.length} documento(s) del almacenamiento; los restantes quedaron sin expediente asociado.`
+      );
+    }
+
+    setErrors((prev) => prev.filter((e) => e.id_registro !== id));
+    setSelectedError((prev) => (prev && prev.id_registro === id ? null : prev));
+    return { ok: true };
+  };
+
+  // Create new user account (Admin only).
+  // La contraseña inicial la cifra el servidor: nunca se guarda en la tabla
+  // como texto legible.
+  const handleAddUser = async (newUser: Usuario) => {
+    const { contrasena, ...sinClave } = newUser;
+    setUsers((prev) => [...prev, sinClave as Usuario]);
+    await insertUsuario(newUser);
+    if (contrasena && (await soportaClavesSeguras())) {
+      await establecerClaveInicial(newUser.id_usuario, contrasena);
+    }
     addAuditLog('Gestión Usuarios', `Creó la cuenta de usuario ${newUser.nombre_usuario} (${newUser.rol}).`);
+  };
+
+  // Cambiar la identidad de una cuenta (Administrador).
+  // Pensado para corregir cuentas creadas con datos de prueba: el nombre de
+  // usuario y el nombre completo se pueden rectificar sin borrar la cuenta,
+  // conservando su historial en registros y auditoría.
+  const handleUpdateUserIdentity = (
+    id_usuario: string,
+    nuevoUsuario: string,
+    nuevoNombreCompleto: string
+  ): { ok: boolean; mensaje?: string } => {
+    if (!currentUser || currentUser.rol !== 'Administrador') {
+      return { ok: false, mensaje: 'Solo un Administrador puede modificar los datos de una cuenta.' };
+    }
+    const target = users.find((u) => u.id_usuario === id_usuario);
+    if (!target) return { ok: false, mensaje: 'La cuenta ya no existe.' };
+
+    const usuarioLimpio = nuevoUsuario.trim().toLowerCase();
+    const nombreLimpio = nuevoNombreCompleto.trim();
+
+    if (!usuarioLimpio || !nombreLimpio) {
+      return { ok: false, mensaje: 'El nombre de usuario y el nombre completo son obligatorios.' };
+    }
+    if (!/^[a-z0-9._-]{3,30}$/.test(usuarioLimpio)) {
+      return {
+        ok: false,
+        mensaje: 'El nombre de usuario debe tener entre 3 y 30 caracteres y solo puede contener letras, números, punto, guion y guion bajo.',
+      };
+    }
+    if (
+      users.some(
+        (u) => u.id_usuario !== id_usuario && u.nombre_usuario.toLowerCase() === usuarioLimpio
+      )
+    ) {
+      return { ok: false, mensaje: `El nombre de usuario "${usuarioLimpio}" ya está en uso por otra cuenta.` };
+    }
+    if (usuarioLimpio === target.nombre_usuario && nombreLimpio === target.nombre_completo) {
+      return { ok: false, mensaje: 'No hay cambios que guardar.' };
+    }
+
+    setUsers((prev) =>
+      prev.map((u) =>
+        u.id_usuario === id_usuario
+          ? { ...u, nombre_usuario: usuarioLimpio, nombre_completo: nombreLimpio }
+          : u
+      )
+    );
+    if (currentUser.id_usuario === id_usuario) {
+      setCurrentUser((prev) =>
+        prev ? { ...prev, nombre_usuario: usuarioLimpio, nombre_completo: nombreLimpio } : prev
+      );
+    }
+    updateUsuario(id_usuario, {
+      nombre_usuario: usuarioLimpio,
+      nombre_completo: nombreLimpio,
+    });
+    addAuditLog(
+      'Gestión Usuarios',
+      `Rectificó los datos de la cuenta ${target.nombre_usuario} (${target.nombre_completo}): ahora es ${usuarioLimpio} (${nombreLimpio}). El historial previo de esa cuenta se conserva.`
+    );
+    return { ok: true };
+  };
+
+  // Restablecer la contraseña de OTRA cuenta (Administrador).
+  // El servidor exige la contraseña del propio Administrador para aceptarlo.
+  const handleResetUserPassword = async (
+    id_usuario: string,
+    nuevaClave: string
+  ): Promise<{ ok: boolean; mensaje?: string }> => {
+    if (!currentUser || currentUser.rol !== 'Administrador') {
+      return { ok: false, mensaje: 'Solo un Administrador puede restablecer contraseñas.' };
+    }
+    const target = users.find((u) => u.id_usuario === id_usuario);
+    if (!target) return { ok: false, mensaje: 'La cuenta ya no existe.' };
+    if (nuevaClave.length < 6) {
+      return { ok: false, mensaje: 'La contraseña debe tener mínimo 6 caracteres.' };
+    }
+
+    if (await soportaClavesSeguras()) {
+      if (!claveSesion) {
+        return {
+          ok: false,
+          mensaje: 'Por seguridad debe volver a iniciar sesión antes de restablecer la contraseña de otra cuenta.',
+        };
+      }
+      const r = await establecerClaveComoAdmin(
+        currentUser.nombre_usuario,
+        claveSesion,
+        id_usuario,
+        nuevaClave
+      );
+      if (!r.ok) return { ok: false, mensaje: r.mensaje || 'El servidor no aceptó el cambio.' };
+    } else {
+      setUsers((prev) =>
+        prev.map((u) => (u.id_usuario === id_usuario ? { ...u, contrasena: nuevaClave } : u))
+      );
+      updateUsuario(id_usuario, { contrasena: nuevaClave });
+    }
+
+    addAuditLog(
+      'Gestión Usuarios',
+      `Restableció la contraseña de acceso de la cuenta ${target.nombre_usuario} (${target.nombre_completo}).`
+    );
+    return { ok: true };
   };
 
   // Manage Medicos (Admin / Programador / Registro etc. - let's allow it in Usuarios view for authorized roles, or admin only. We can pass it)
@@ -623,19 +873,40 @@ export default function App() {
     );
   };
 
-  // Change own password (every logged-in user, security requirement)
-  const handleChangePassword = (nuevaClave: string) => {
-    if (!currentUser) return;
+  // Change own password (every logged-in user, security requirement).
+  // Con la protección instalada, la contraseña actual la verifica el servidor
+  // y solo allí queda guardada (cifrada); el navegador nunca la almacena.
+  const handleChangePassword = async (
+    claveActual: string,
+    nuevaClave: string
+  ): Promise<{ ok: boolean; mensaje?: string }> => {
+    if (!currentUser) return { ok: false, mensaje: 'No hay una sesión activa.' };
     const id = currentUser.id_usuario;
-    setUsers((prev) =>
-      prev.map((u) => (u.id_usuario === id ? { ...u, contrasena: nuevaClave } : u))
-    );
-    setCurrentUser((prev) => (prev ? { ...prev, contrasena: nuevaClave } : prev));
-    updateUsuario(id, { contrasena: nuevaClave });
+
+    const remoto = await cambiarClavePropia(currentUser.nombre_usuario, claveActual, nuevaClave);
+
+    if (remoto.soportado) {
+      if (!remoto.ok) {
+        return { ok: false, mensaje: remoto.mensaje || 'La contraseña actual es incorrecta.' };
+      }
+    } else {
+      // Método anterior, mientras la base no tenga la protección aplicada.
+      if (currentUser.contrasena !== claveActual) {
+        return { ok: false, mensaje: 'La contraseña actual es incorrecta.' };
+      }
+      setUsers((prev) =>
+        prev.map((u) => (u.id_usuario === id ? { ...u, contrasena: nuevaClave } : u))
+      );
+      setCurrentUser((prev) => (prev ? { ...prev, contrasena: nuevaClave } : prev));
+      updateUsuario(id, { contrasena: nuevaClave });
+    }
+
+    setClaveSesion(nuevaClave);
     addAuditLog(
       'Cambio de Contraseña',
       `El usuario ${currentUser.nombre_usuario} actualizó su propia contraseña de acceso por seguridad.`
     );
+    return { ok: true };
   };
 
   // Toggle user active status (Admin only)
@@ -781,6 +1052,7 @@ export default function App() {
             selectedError={selectedError}
             onSelectError={setSelectedError}
             onUpdateErrorStatus={handleUpdateErrorStatus}
+            onDeleteError={handleDeleteError}
             onNavigate={setActivePage}
             tiposError={tiposError}
           />
@@ -805,6 +1077,8 @@ export default function App() {
             onAddUser={handleAddUser}
             onUpdateUserStatus={handleUpdateUserStatus}
             onUpdateUserRole={handleUpdateUserRole}
+            onUpdateUserIdentity={handleUpdateUserIdentity}
+            onResetUserPassword={handleResetUserPassword}
             onDeleteUser={handleDeleteUser}
             onNavigate={setActivePage}
             medicos={medicos}
@@ -938,7 +1212,9 @@ export default function App() {
         <SyncStatus
           sincronizando={sincronizando}
           syncError={syncError}
+          avisoRecuperacion={avisoRecuperacion}
           onDismiss={() => setSyncError(null)}
+          onDismissRecuperacion={() => setAvisoRecuperacion(null)}
         />
       </div>
     );
@@ -1451,7 +1727,9 @@ export default function App() {
       <SyncStatus
         sincronizando={sincronizando}
         syncError={syncError}
+        avisoRecuperacion={avisoRecuperacion}
         onDismiss={() => setSyncError(null)}
+        onDismissRecuperacion={() => setAvisoRecuperacion(null)}
       />
 
       {/* Security modal: every user can change their own password */}

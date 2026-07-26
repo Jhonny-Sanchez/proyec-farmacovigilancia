@@ -11,7 +11,12 @@ import {
   UserRole,
   DocumentoAdjunto,
 } from '../types';
-import { obtenerEnlacePDF, subirPDF } from '../dataService';
+import {
+  obtenerEnlacePDF,
+  subirPDF,
+  existeRegistro,
+  actualizarRegistroVerificado,
+} from '../dataService';
 import { fechaLocalISO } from '../utils';
 // Carga diferida: pdf.js y pdf-lib (≈1 MB) solo se descargan al abrir el anotador
 const PdfAnnotatorModal = lazy(() => import('./PdfAnnotatorModal'));
@@ -35,6 +40,7 @@ import {
   Eye,
   Loader2,
   PenLine,
+  AlertTriangle,
 } from 'lucide-react';
 
 // Categorías de documentos (las 8)
@@ -82,6 +88,9 @@ interface RegistrosViewProps {
     newStatus: ErrorStatus,
     updatedFields?: Partial<RegistroError>
   ) => void;
+  // Eliminación definitiva de un expediente. Solo la ejerce el Administrador
+  // y exige un motivo, que queda en la auditoría inmutable.
+  onDeleteError: (id: string, motivo: string) => Promise<{ ok: boolean; mensaje?: string }>;
   onNavigate: (page: string) => void;
   tiposError: string[];
 }
@@ -92,6 +101,7 @@ export default function RegistrosView({
   selectedError,
   onSelectError,
   onUpdateErrorStatus,
+  onDeleteError,
   onNavigate,
   tiposError,
 }: RegistrosViewProps) {
@@ -275,6 +285,16 @@ export default function RegistrosView({
     setAttachUploading(true);
 
     try {
+      // Se comprueba que el expediente siga existiendo en el servidor ANTES
+      // de subir: si no existe, el archivo quedaría en la nube sin dueño y el
+      // usuario creería que quedó adjunto.
+      if (!(await existeRegistro(selectedError.id_registro))) {
+        setAttachError(
+          `El expediente ${selectedError.id_registro} ya no existe en la base de datos del servidor. Actualice la página antes de adjuntar documentos.`
+        );
+        return;
+      }
+
       const ruta = await subirPDF(newDocFile, selectedError.id_registro, newDocCategory);
       if (!ruta) {
         setAttachError('No se pudo subir el archivo a la nube. Verifique su conexión e intente nuevamente.');
@@ -308,6 +328,15 @@ export default function RegistrosView({
         [newDocCategory]: updatedArray,
       };
 
+      // El anexo solo se da por bueno cuando la base confirma la escritura.
+      const guardado = await actualizarRegistroVerificado(selectedError.id_registro, updatedFields);
+      if (!guardado.ok) {
+        setAttachError(
+          `El archivo se subió a la nube pero NO quedó anexado al expediente: ${guardado.mensaje || 'error del servidor'}. Intente adjuntarlo nuevamente.`
+        );
+        return;
+      }
+
       onUpdateErrorStatus(selectedError.id_registro, selectedError.estado_actual, updatedFields);
 
       onSelectError({
@@ -320,6 +349,53 @@ export default function RegistrosView({
       setShowAttachForm(false);
     } finally {
       setAttachUploading(false);
+    }
+  };
+
+  // ELIMINACIÓN DEFINITIVA DE UN EXPEDIENTE (SOLO ADMINISTRADOR)
+  //
+  // Se pide escribir el código exacto del expediente y un motivo: son dos
+  // barreras deliberadas contra el clic accidental sobre historia clínica.
+  // Lo que se elimina son la ficha y sus PDF; el asiento en la auditoría
+  // (que es inmutable) conserva para siempre la huella de qué se eliminó,
+  // quién lo hizo y por qué.
+  const [showDeleteRecord, setShowDeleteRecord] = useState(false);
+  const [deleteConfirmId, setDeleteConfirmId] = useState('');
+  const [deleteReason, setDeleteReason] = useState('');
+  const [deleteError, setDeleteError] = useState('');
+  const [deleting, setDeleting] = useState(false);
+
+  const cerrarEliminacion = () => {
+    setShowDeleteRecord(false);
+    setDeleteConfirmId('');
+    setDeleteReason('');
+    setDeleteError('');
+  };
+
+  const handleDeleteRecord = async () => {
+    if (!selectedError) return;
+    setDeleteError('');
+
+    if (deleteConfirmId.trim().toUpperCase() !== selectedError.id_registro.toUpperCase()) {
+      setDeleteError('El código escrito no coincide con el del expediente que va a eliminar.');
+      return;
+    }
+    if (deleteReason.trim().length < 10) {
+      setDeleteError('Escriba el motivo de la eliminación (mínimo 10 caracteres). Quedará en la auditoría.');
+      return;
+    }
+
+    setDeleting(true);
+    try {
+      const r = await onDeleteError(selectedError.id_registro, deleteReason.trim());
+      if (!r.ok) {
+        setDeleteError(r.mensaje || 'No se pudo eliminar el expediente.');
+        return;
+      }
+      cerrarEliminacion();
+      onNavigate('registros');
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -1160,6 +1236,103 @@ export default function RegistrosView({
                   </span>
                 </div>
               </div>
+
+              {/* ZONA DE ELIMINACIÓN — exclusiva del Administrador */}
+              {currentUser.rol === 'Administrador' && (
+                <div className="border-t border-red-500/20 pt-4 mt-6 space-y-3">
+                  <span className="text-[10px] font-bold uppercase text-red-400 tracking-wider">
+                    Eliminación del Expediente
+                  </span>
+
+                  {!showDeleteRecord ? (
+                    <>
+                      <p className="text-[10px] text-[#9CA3AF] leading-relaxed">
+                        Retira del sistema el expediente completo y sus documentos PDF. Úselo para
+                        expedientes creados por error o duplicados. La auditoría conserva de forma
+                        permanente el detalle de lo eliminado.
+                      </p>
+                      <button
+                        id="open-delete-record-btn"
+                        onClick={() => setShowDeleteRecord(true)}
+                        className="w-full py-2 rounded-lg border border-red-500/30 text-red-400 hover:bg-red-500/10 text-[11px] font-bold transition flex items-center justify-center gap-1.5"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        Eliminar este expediente
+                      </button>
+                    </>
+                  ) : (
+                    <div className="bg-[#1F1315] border border-red-500/30 rounded-lg p-3 space-y-3">
+                      <p className="text-[10px] text-red-300 leading-relaxed">
+                        Esta acción no se puede deshacer. Se eliminarán la ficha del paciente{' '}
+                        <strong>
+                          {selectedError.nombre_paciente} {selectedError.apellidos_paciente}
+                        </strong>{' '}
+                        y todos sus documentos PDF.
+                      </p>
+
+                      <div className="space-y-1">
+                        <label
+                          htmlFor="confirm-delete-id"
+                          className="block text-[10px] font-semibold text-[#9CA3AF]"
+                        >
+                          Escriba el código{' '}
+                          <span className="font-mono text-red-300">{selectedError.id_registro}</span>{' '}
+                          para confirmar:
+                        </label>
+                        <input
+                          id="confirm-delete-id"
+                          type="text"
+                          value={deleteConfirmId}
+                          onChange={(e) => setDeleteConfirmId(e.target.value)}
+                          autoComplete="off"
+                          className="w-full bg-[#0B1120] border border-[#1F2937] rounded-lg px-3 py-2 text-[11px] text-[#F3F4F6] font-mono focus:border-red-500 outline-none transition"
+                        />
+                      </div>
+
+                      <div className="space-y-1">
+                        <label
+                          htmlFor="delete-reason"
+                          className="block text-[10px] font-semibold text-[#9CA3AF]"
+                        >
+                          Motivo de la eliminación (queda en la auditoría):
+                        </label>
+                        <textarea
+                          id="delete-reason"
+                          value={deleteReason}
+                          onChange={(e) => setDeleteReason(e.target.value)}
+                          rows={2}
+                          className="w-full bg-[#0B1120] border border-[#1F2937] rounded-lg px-3 py-2 text-[11px] text-[#F3F4F6] focus:border-red-500 outline-none transition resize-none"
+                        />
+                      </div>
+
+                      {deleteError && (
+                        <p className="text-[10px] text-red-400 flex items-start gap-1.5">
+                          <AlertTriangle className="w-3.5 h-3.5 flex-shrink-0 mt-0.5" />
+                          {deleteError}
+                        </p>
+                      )}
+
+                      <div className="flex gap-2">
+                        <button
+                          onClick={cerrarEliminacion}
+                          disabled={deleting}
+                          className="flex-1 py-2 rounded-lg border border-[#1F2937] text-[11px] font-semibold text-[#9CA3AF] hover:text-white transition"
+                        >
+                          Cancelar
+                        </button>
+                        <button
+                          id="confirm-delete-record-btn"
+                          onClick={handleDeleteRecord}
+                          disabled={deleting}
+                          className="flex-1 py-2 rounded-lg bg-red-600 hover:bg-red-700 disabled:opacity-50 text-[11px] font-bold text-white transition"
+                        >
+                          {deleting ? 'Eliminando…' : 'Eliminar definitivamente'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           </div>
         </div>

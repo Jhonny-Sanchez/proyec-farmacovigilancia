@@ -8,6 +8,12 @@ import { Usuario, ROLES_CATALOG, UserRole, AccountStatus, ProtocoloOncologico } 
 import { fechaLocalISO } from '../utils';
 import { Users, Plus, Shield, CheckCircle2, XCircle, ArrowLeft, Trash2, Edit, Stethoscope, AlertTriangle, FlaskConical, Search, ChevronDown } from 'lucide-react';
 
+// Cuenta principal del sistema: se protege por su identificador y no por su
+// nombre de usuario, para que el Administrador pueda rectificar ese nombre
+// (venía con datos de prueba) sin perder la protección. La base de datos
+// aplica la misma regla en la política usuarios_delete.
+const CUENTA_PRINCIPAL = 'USR-001';
+
 // Los nombres de protocolo son frases largas ("CAPEOX adyuvante + Bevacizumab"):
 // se convierten en un identificador válido para los atributos id del HTML.
 const idElemento = (nombre: string) =>
@@ -25,6 +31,15 @@ interface UsuariosViewProps {
   onAddUser: (user: Usuario) => void;
   onUpdateUserStatus: (id_usuario: string, status: AccountStatus) => void;
   onUpdateUserRole: (id_usuario: string, role: UserRole) => void;
+  onUpdateUserIdentity: (
+    id_usuario: string,
+    nombreUsuario: string,
+    nombreCompleto: string
+  ) => { ok: boolean; mensaje?: string };
+  onResetUserPassword: (
+    id_usuario: string,
+    nuevaClave: string
+  ) => Promise<{ ok: boolean; mensaje?: string }>;
   onDeleteUser: (id_usuario: string) => void;
   onNavigate: (page: string) => void;
   medicos: string[];
@@ -44,6 +59,8 @@ export default function UsuariosView({
   onAddUser,
   onUpdateUserStatus,
   onUpdateUserRole,
+  onUpdateUserIdentity,
+  onResetUserPassword,
   onDeleteUser,
   onNavigate,
   medicos,
@@ -64,6 +81,61 @@ export default function UsuariosView({
   const [role, setRole] = useState<UserRole>('Consulta');
 
   const [feedback, setFeedback] = useState('');
+
+  // Rectificación de la identidad de una cuenta (nombre de usuario y nombre
+  // completo). Sirve, por ejemplo, para corregir cuentas creadas con datos de
+  // prueba sin perder su historial en registros y auditoría.
+  const [editandoId, setEditandoId] = useState<string | null>(null);
+  const [editUsuario, setEditUsuario] = useState('');
+  const [editNombre, setEditNombre] = useState('');
+  const [editError, setEditError] = useState('');
+
+  const abrirEdicion = (u: Usuario) => {
+    setEditandoId(u.id_usuario);
+    setEditUsuario(u.nombre_usuario);
+    setEditNombre(u.nombre_completo);
+    setEditError('');
+    setClaveNueva('');
+    setClaveMensaje('');
+  };
+
+  const cerrarEdicion = () => {
+    setEditandoId(null);
+    setEditError('');
+    setClaveNueva('');
+    setClaveMensaje('');
+  };
+
+  const guardarEdicion = (id_usuario: string) => {
+    const r = onUpdateUserIdentity(id_usuario, editUsuario, editNombre);
+    if (!r.ok) {
+      setEditError(r.mensaje || 'No se pudo guardar el cambio.');
+      return;
+    }
+    setFeedback(`Los datos de la cuenta se actualizaron correctamente a "${editUsuario.trim().toLowerCase()}".`);
+    cerrarEdicion();
+  };
+
+  // Restablecimiento de contraseña de otra cuenta (para olvidos del personal)
+  const [claveNueva, setClaveNueva] = useState('');
+  const [claveMensaje, setClaveMensaje] = useState('');
+  const [claveGuardando, setClaveGuardando] = useState(false);
+
+  const restablecerClave = async (id_usuario: string) => {
+    setClaveMensaje('');
+    setClaveGuardando(true);
+    try {
+      const r = await onResetUserPassword(id_usuario, claveNueva);
+      setClaveMensaje(
+        r.ok
+          ? 'Contraseña restablecida. Comuníquesela al usuario y pídale que la cambie al ingresar.'
+          : r.mensaje || 'No se pudo restablecer la contraseña.'
+      );
+      if (r.ok) setClaveNueva('');
+    } finally {
+      setClaveGuardando(false);
+    }
+  };
 
   // Medicos states
   const [medicoName, setMedicoName] = useState('');
@@ -390,7 +462,8 @@ export default function UsuariosView({
                 </thead>
                 <tbody className="divide-y divide-[#1F2937]/40">
                   {users.map((user) => (
-                    <tr key={user.id_usuario} className="hover:bg-[#1F2937]/10 transition">
+                    <React.Fragment key={user.id_usuario}>
+                    <tr className="hover:bg-[#1F2937]/10 transition">
                       <td className="p-3">
                         <span className="block font-mono text-[10px] text-gray-500">{user.id_usuario}</span>
                         <span className="font-semibold text-[#22D3EE] font-mono">{user.nombre_usuario}</span>
@@ -433,8 +506,21 @@ export default function UsuariosView({
                         </span>
                       </td>
                       <td className="p-3 text-right">
-                        {user.nombre_usuario !== 'admin' && (
-                          <div className="flex items-center justify-end gap-2">
+                        <div className="flex items-center justify-end gap-2 flex-wrap">
+                          <button
+                            id={`edit-user-${user.id_usuario}`}
+                            onClick={() =>
+                              editandoId === user.id_usuario ? cerrarEdicion() : abrirEdicion(user)
+                            }
+                            className="text-xs px-2.5 py-1 rounded transition border font-semibold text-[#22D3EE] border-[#22D3EE]/20 hover:bg-cyan-500/10 flex items-center gap-1"
+                            title="Rectificar nombre de usuario, nombre completo o contraseña"
+                          >
+                            <Edit className="w-3.5 h-3.5" />
+                            {editandoId === user.id_usuario ? 'Cerrar' : 'Editar'}
+                          </button>
+                        </div>
+                        {user.id_usuario !== CUENTA_PRINCIPAL && (
+                          <div className="flex items-center justify-end gap-2 mt-2">
                             <button
                               id={`toggle-user-status-${user.id_usuario}`}
                               onClick={() =>
@@ -472,8 +558,118 @@ export default function UsuariosView({
                             )}
                           </div>
                         )}
+                        {user.id_usuario === CUENTA_PRINCIPAL && (
+                          <p className="text-[10px] text-gray-500 mt-2 max-w-[220px] ml-auto leading-tight">
+                            Cuenta principal: no se puede desactivar ni eliminar.
+                          </p>
+                        )}
                       </td>
                     </tr>
+                    {editandoId === user.id_usuario && (
+                      <tr className="bg-[#0B1120]/60">
+                        <td colSpan={5} className="p-4">
+                          <div className="space-y-4">
+                            <div className="flex items-center gap-2 text-[#22D3EE]">
+                              <Edit className="w-3.5 h-3.5" />
+                              <h5 className="text-xs font-bold">
+                                Rectificar la cuenta{' '}
+                                <span className="font-mono">{user.id_usuario}</span>
+                              </h5>
+                            </div>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                              <div className="space-y-1">
+                                <label
+                                  htmlFor={`edit-username-${user.id_usuario}`}
+                                  className="block text-[10px] font-semibold text-[#9CA3AF] uppercase tracking-wider"
+                                >
+                                  Nombre de usuario (para ingresar)
+                                </label>
+                                <input
+                                  id={`edit-username-${user.id_usuario}`}
+                                  type="text"
+                                  value={editUsuario}
+                                  onChange={(e) => setEditUsuario(e.target.value)}
+                                  autoComplete="off"
+                                  className="w-full bg-[#0B1120] border border-[#1F2937] rounded-lg px-3 py-2 text-xs text-[#F3F4F6] font-mono focus:border-[#3B82F6] outline-none transition"
+                                />
+                              </div>
+                              <div className="space-y-1">
+                                <label
+                                  htmlFor={`edit-fullname-${user.id_usuario}`}
+                                  className="block text-[10px] font-semibold text-[#9CA3AF] uppercase tracking-wider"
+                                >
+                                  Nombre completo (real)
+                                </label>
+                                <input
+                                  id={`edit-fullname-${user.id_usuario}`}
+                                  type="text"
+                                  value={editNombre}
+                                  onChange={(e) => setEditNombre(e.target.value)}
+                                  autoComplete="off"
+                                  className="w-full bg-[#0B1120] border border-[#1F2937] rounded-lg px-3 py-2 text-xs text-[#F3F4F6] focus:border-[#3B82F6] outline-none transition"
+                                />
+                              </div>
+                            </div>
+
+                            {editError && (
+                              <p className="text-[11px] text-red-400 flex items-start gap-1.5">
+                                <AlertTriangle className="w-3.5 h-3.5 flex-shrink-0 mt-0.5" />
+                                {editError}
+                              </p>
+                            )}
+
+                            <div className="flex gap-2">
+                              <button
+                                id={`save-user-identity-${user.id_usuario}`}
+                                onClick={() => guardarEdicion(user.id_usuario)}
+                                className="px-3 py-1.5 bg-[#3B82F6] hover:bg-blue-600 text-[11px] font-bold text-white rounded-lg transition"
+                              >
+                                Guardar datos de la cuenta
+                              </button>
+                              <button
+                                onClick={cerrarEdicion}
+                                className="px-3 py-1.5 border border-[#1F2937] text-[11px] font-semibold text-[#9CA3AF] hover:text-white rounded-lg transition"
+                              >
+                                Cancelar
+                              </button>
+                            </div>
+
+                            <div className="border-t border-[#1F2937] pt-3 space-y-2">
+                              <label
+                                htmlFor={`reset-password-${user.id_usuario}`}
+                                className="block text-[10px] font-semibold text-[#9CA3AF] uppercase tracking-wider"
+                              >
+                                Restablecer contraseña (mínimo 6 caracteres)
+                              </label>
+                              <div className="flex gap-2 flex-wrap">
+                                <input
+                                  id={`reset-password-${user.id_usuario}`}
+                                  type="text"
+                                  value={claveNueva}
+                                  onChange={(e) => setClaveNueva(e.target.value)}
+                                  placeholder="Nueva contraseña para esta cuenta"
+                                  autoComplete="off"
+                                  className="flex-1 min-w-[220px] bg-[#0B1120] border border-[#1F2937] rounded-lg px-3 py-2 text-xs text-[#F3F4F6] font-mono placeholder-gray-600 focus:border-[#3B82F6] outline-none transition"
+                                />
+                                <button
+                                  id={`submit-reset-password-${user.id_usuario}`}
+                                  onClick={() => restablecerClave(user.id_usuario)}
+                                  disabled={claveGuardando || claveNueva.length < 6}
+                                  className="px-3 py-1.5 border border-amber-400/30 text-amber-300 hover:bg-amber-500/10 disabled:opacity-40 disabled:cursor-not-allowed text-[11px] font-bold rounded-lg transition"
+                                >
+                                  {claveGuardando ? 'Aplicando…' : 'Restablecer'}
+                                </button>
+                              </div>
+                              {claveMensaje && (
+                                <p className="text-[11px] text-[#9CA3AF]">{claveMensaje}</p>
+                              )}
+                            </div>
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                    </React.Fragment>
                   ))}
                 </tbody>
               </table>
