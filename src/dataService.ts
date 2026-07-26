@@ -251,12 +251,27 @@ export async function deleteUsuario(id_usuario: string): Promise<boolean> {
   return true;
 }
 
-// Siembra las cuentas base la primera vez que la tabla está vacía
+// Siembra las cuentas base la primera vez que la tabla está vacía.
+// Con la protección de claves instalada la contraseña no es una columna: se
+// asigna después, cifrada por la base, con establecerClaveInicial.
 export async function seedUsuarios(iniciales: Usuario[]) {
+  const seguro = await soportaClavesSeguras();
+  const filas = seguro
+    ? iniciales.map(({ contrasena, ...resto }) => resto)
+    : iniciales;
+
   const { error } = await supabase
     .from('usuarios')
-    .upsert(iniciales, { onConflict: 'id_usuario', ignoreDuplicates: true });
-  if (error) console.error('Error al sembrar usuarios iniciales:', error);
+    .upsert(filas, { onConflict: 'id_usuario', ignoreDuplicates: true });
+  if (error) {
+    console.error('Error al sembrar usuarios iniciales:', error);
+    return;
+  }
+
+  if (!seguro) return;
+  for (const u of iniciales) {
+    if (u.contrasena) await establecerClaveInicial(u.id_usuario, u.contrasena);
+  }
 }
 
 // ============ SEGURIDAD DE CONTRASEÑAS ============
