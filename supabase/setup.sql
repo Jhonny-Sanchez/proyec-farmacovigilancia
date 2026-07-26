@@ -232,6 +232,12 @@ create policy "protocolos_delete" on protocolos for delete to anon, authenticate
 
 create extension if not exists pgcrypto with schema extensions;
 
+-- pgcrypto vive normalmente en el esquema "extensions", pero en proyectos
+-- antiguos puede estar en "public". Se incluyen ambos en la ruta de búsqueda
+-- y las funciones crypt/gen_salt se invocan sin calificar, para que el script
+-- funcione en cualquiera de los dos casos.
+set search_path = extensions, public;
+
 alter table usuarios add column if not exists contrasena_hash text;
 
 -- Conversión de las contraseñas existentes (solo mientras exista la columna
@@ -243,8 +249,8 @@ begin
     where table_schema = 'public' and table_name = 'usuarios' and column_name = 'contrasena'
   ) then
     execute $sql$
-      update usuarios
-         set contrasena_hash = extensions.crypt(contrasena, extensions.gen_salt('bf', 10))
+      update public.usuarios
+         set contrasena_hash = crypt(contrasena, gen_salt('bf', 10))
        where contrasena_hash is null and contrasena is not null
     $sql$;
   end if;
@@ -266,7 +272,7 @@ returns table (
 language sql
 stable
 security definer
-set search_path = public, extensions
+set search_path = extensions, public
 as $$
   select u.id_usuario, u.nombre_usuario, u.nombre_completo, u.rol,
          u.estado_cuenta, u.fecha_creacion, u.creado_por
@@ -275,7 +281,7 @@ as $$
      and coalesce(p_clave, '') <> ''
      and lower(u.nombre_usuario) = lower(btrim(p_usuario))
      and u.contrasena_hash is not null
-     and u.contrasena_hash = extensions.crypt(p_clave, u.contrasena_hash);
+     and u.contrasena_hash = crypt(p_clave, u.contrasena_hash);
 $$;
 
 -- Cambio de la contraseña propia: exige acertar la contraseña actual.
@@ -284,7 +290,7 @@ create or replace function public.cambiar_clave_propia(
 ) returns boolean
 language plpgsql
 security definer
-set search_path = public, extensions
+set search_path = extensions, public
 as $$
 declare
   v_id text;
@@ -298,14 +304,14 @@ begin
    where lower(u.nombre_usuario) = lower(btrim(p_usuario))
      and u.estado_cuenta = 'Activo'
      and u.contrasena_hash is not null
-     and u.contrasena_hash = extensions.crypt(p_clave_actual, u.contrasena_hash);
+     and u.contrasena_hash = crypt(p_clave_actual, u.contrasena_hash);
 
   if v_id is null then
     return false;
   end if;
 
   update public.usuarios
-     set contrasena_hash = extensions.crypt(p_clave_nueva, extensions.gen_salt('bf', 10))
+     set contrasena_hash = crypt(p_clave_nueva, gen_salt('bf', 10))
    where id_usuario = v_id;
   return true;
 end $$;
@@ -317,7 +323,7 @@ create or replace function public.establecer_clave_inicial(
 ) returns boolean
 language plpgsql
 security definer
-set search_path = public, extensions
+set search_path = extensions, public
 as $$
 begin
   if length(coalesce(p_clave, '')) < 6 then
@@ -325,7 +331,7 @@ begin
   end if;
 
   update public.usuarios
-     set contrasena_hash = extensions.crypt(p_clave, extensions.gen_salt('bf', 10))
+     set contrasena_hash = crypt(p_clave, gen_salt('bf', 10))
    where id_usuario = p_id_usuario
      and contrasena_hash is null;
   return found;
@@ -338,7 +344,7 @@ create or replace function public.establecer_clave_admin(
 ) returns boolean
 language plpgsql
 security definer
-set search_path = public, extensions
+set search_path = extensions, public
 as $$
 declare
   v_admin boolean;
@@ -353,14 +359,14 @@ begin
      and u.rol = 'Administrador'
      and u.estado_cuenta = 'Activo'
      and u.contrasena_hash is not null
-     and u.contrasena_hash = extensions.crypt(p_admin_clave, u.contrasena_hash);
+     and u.contrasena_hash = crypt(p_admin_clave, u.contrasena_hash);
 
   if v_admin is not true then
     return false;
   end if;
 
   update public.usuarios
-     set contrasena_hash = extensions.crypt(p_clave_nueva, extensions.gen_salt('bf', 10))
+     set contrasena_hash = crypt(p_clave_nueva, gen_salt('bf', 10))
    where id_usuario = p_id_objetivo;
   return found;
 end $$;
@@ -391,20 +397,6 @@ grant insert (id_usuario, nombre_usuario, nombre_completo, rol, estado_cuenta,
 grant update (nombre_usuario, nombre_completo, rol, estado_cuenta)
   on public.usuarios to anon, authenticated;
 grant delete on public.usuarios to anon, authenticated;
-
--- ============ VERIFICACIÓN ============
--- Al terminar debe mostrar rls_activo = true en las 8 tablas.
-select tablename as tabla, rowsecurity as rls_activo
-from pg_tables
-where schemaname = 'public'
-  and tablename in ('registros_error','usuarios','programaciones_citas',
-                    'volumenes_formulas','audit_logs','medicos','tipos_error','protocolos')
-order by tablename;
-
--- Todas las cuentas deben quedar con clave_cifrada = true.
-select nombre_usuario, rol, estado_cuenta, (contrasena_hash is not null) as clave_cifrada
-from usuarios
-order by fecha_creacion;
 
 -- ============ 3. STORAGE (bucket "documentos") ============
 -- Subir y leer ya están permitidos; el borrado general sigue bloqueado.
@@ -449,3 +441,38 @@ using (
     where r.id_registro = (storage.foldername(name))[1]
   )
 );
+
+-- ============ VERIFICACIÓN (va de última a propósito) ============
+-- El editor de Supabase solo muestra el resultado de la ÚLTIMA consulta, así
+-- que esta comprobación cierra el script. Debe verse una tabla con las 10
+-- cuentas y clave_cifrada = true en todas, y politicas_ok = true.
+select
+  u.nombre_usuario,
+  u.rol,
+  u.estado_cuenta,
+  (u.contrasena_hash is not null) as clave_cifrada,
+  (
+    select count(*) = 8
+    from pg_tables t
+    where t.schemaname = 'public'
+      and t.rowsecurity
+      and t.tablename in ('registros_error','usuarios','programaciones_citas',
+                          'volumenes_formulas','audit_logs','medicos',
+                          'tipos_error','protocolos')
+  ) as rls_en_las_8_tablas,
+  (
+    select count(*) = 2
+    from pg_policies p
+    where p.schemaname = 'storage'
+      and p.tablename = 'objects'
+      and p.policyname in ('docs_delete_retencion','docs_delete_huerfanos')
+  ) as politicas_de_borrado_ok,
+  (
+    select count(*) = 1
+    from pg_policies p
+    where p.schemaname = 'public'
+      and p.tablename = 'registros_error'
+      and p.policyname = 'registros_delete'
+  ) as borrado_de_expedientes_ok
+from usuarios u
+order by u.fecha_creacion;
