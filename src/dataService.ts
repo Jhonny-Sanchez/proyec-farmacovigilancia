@@ -650,6 +650,27 @@ export interface RegistroRecuperado {
   paciente: string;
 }
 
+// Acción con la que queda asentada en la auditoría la eliminación de un
+// expediente. Debe coincidir con la que escribe App.tsx.
+export const ACCION_ELIMINACION = 'Eliminación de Expediente';
+
+// Cédulas de los expedientes que un Administrador eliminó deliberadamente.
+// Se leen del detalle del asiento de auditoría, que incluye "C.C. <número>".
+async function cedulasDeExpedientesEliminados(): Promise<Set<string>> {
+  const { data, error } = await supabase
+    .from('audit_logs')
+    .select('detalle')
+    .eq('accion', ACCION_ELIMINACION);
+
+  const cedulas = new Set<string>();
+  if (error || !data) return cedulas;
+  for (const fila of data as { detalle: string }[]) {
+    const m = /C\.C\.\s*([0-9]+)/.exec(fila.detalle || '');
+    if (m) cedulas.add(m[1]);
+  }
+  return cedulas;
+}
+
 // Red de seguridad: expedientes que quedaron guardados SOLO en este equipo.
 //
 // Ocurría cuando dos personas registraban al mismo tiempo: ambas generaban el
@@ -669,11 +690,18 @@ export async function recuperarRegistrosLocales(
   enServidor: RegistroError[]
 ): Promise<RegistroRecuperado[]> {
   const cedulasEnServidor = new Set(enServidor.map((r) => (r.numero_documento || '').trim()));
+
+  // Expedientes que el Administrador eliminó a propósito: no deben volver.
+  // La lista se consulta en la auditoría (que es común a todos los equipos e
+  // inmutable) y no en el respaldo local, porque el equipo que conserva la
+  // copia puede no ser el mismo desde el que se hizo la eliminación.
+  const cedulasEliminadas = await cedulasDeExpedientesEliminados();
+
   const recuperados: RegistroRecuperado[] = [];
 
   for (const local of respaldoLocal) {
     const cedula = (local.numero_documento || '').trim();
-    if (!cedula || cedulasEnServidor.has(cedula)) continue;
+    if (!cedula || cedulasEnServidor.has(cedula) || cedulasEliminadas.has(cedula)) continue;
 
     const { historia_clinica, politerapia_monoterapia, formula_medica, consentimiento_informado,
             resultados_laboratorio, resultados_imagenes, autorizacion_eps, otros_documentos,

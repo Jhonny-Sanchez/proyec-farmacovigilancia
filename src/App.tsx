@@ -8,6 +8,7 @@ import {
   deleteRegistro,
   eliminarPDFs,
   recuperarRegistrosLocales,
+  ACCION_ELIMINACION,
   verificarCredenciales,
   cambiarClavePropia,
   establecerClaveInicial,
@@ -661,15 +662,18 @@ export default function App() {
       ((target[cat] as DocumentoAdjunto[]) || []).map((d) => d.url).filter((u): u is string => !!u)
     );
 
+    // El asiento va primero y menciona la cédula: además de dejar la huella
+    // de lo eliminado, es la marca que impide que la recuperación automática
+    // de respaldos locales vuelva a resucitar este expediente en otro equipo.
     addAuditLog(
-      'Eliminación de Expediente',
+      ACCION_ELIMINACION,
       `Eliminó definitivamente el expediente ${id} del paciente ${target.nombre_paciente} ${target.apellidos_paciente} (C.C. ${target.numero_documento}, EPS ${target.eps}, médico ${target.medico}), registrado el ${target.fecha_registro} por ${target.usuario_registro} y en estado ${target.estado_actual}, junto con sus ${rutas.length} documento(s) PDF. Motivo indicado: ${motivo}`
     );
 
     const borrado = await deleteRegistro(id);
     if (!borrado.ok) {
       addAuditLog(
-        'Eliminación de Expediente',
+        'Intento de Eliminación',
         `El intento de eliminar el expediente ${id} no prosperó: ${borrado.mensaje || 'error del servidor'}. El expediente sigue en el sistema.`
       );
       return { ok: false, mensaje: borrado.mensaje };
@@ -678,7 +682,7 @@ export default function App() {
     const eliminados = await eliminarPDFs(rutas);
     if (rutas.length > 0 && eliminados < rutas.length) {
       addAuditLog(
-        'Eliminación de Expediente',
+        'Retiro de Documentos',
         `Del expediente ${id} se retiraron ${eliminados} de ${rutas.length} documento(s) del almacenamiento; los restantes quedaron sin expediente asociado.`
       );
     }
