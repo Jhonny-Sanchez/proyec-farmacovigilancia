@@ -11,6 +11,10 @@ import {
   Calculator,
   CheckCircle2,
   Database,
+  Download,
+  FileCheck2,
+  FileText,
+  FileUp,
   FileWarning,
   FlaskConical,
   Info,
@@ -28,6 +32,11 @@ import type {
   ResultadoVerificacionPaquete,
   ValorEntradaNeutropenia,
 } from '../lib/motor_neutropenia_types';
+import { extraerYParsearArchivoPdf } from '../lib/pdfNeutropeniaBrowser';
+import {
+  descargarPdfFicticioDemo,
+  type ResultadoExtraccionPdf,
+} from '../lib/pdfNeutropeniaParser';
 
 interface LaboratorioIAViewProps {
   modoPublico?: boolean;
@@ -171,6 +180,17 @@ interface ComparacionPruebaTecnica {
   superada: boolean;
 }
 
+interface VerificacionImportacionPdf {
+  verificada: boolean;
+  referencia: number;
+  diferenciaAbsoluta: number;
+}
+
+type OrigenFormulario =
+  | { tipo: 'manual' }
+  | { tipo: 'test_vector' }
+  | { tipo: 'pdf'; nombreArchivo: string; coincideVectorReferencia: boolean };
+
 interface ResultadoCalculoExperimental {
   puntaje: number;
   camposImputados: Array<{
@@ -181,6 +201,7 @@ interface ResultadoCalculoExperimental {
   camposIngresados: number;
   totalCampos: number;
   comparacionPruebaTecnica: ComparacionPruebaTecnica | null;
+  verificacionPdf: VerificacionImportacionPdf | null;
 }
 
 function formatearValorJSON(valor: string | number): string {
@@ -211,9 +232,17 @@ export default function LaboratorioIAView({
   const [borradoresNumericos, setBorradoresNumericos] = useState<Record<string, string>>({});
   const [indicesCategoricos, setIndicesCategoricos] = useState<Record<string, string>>({});
   const [casoPruebaTecnicaActivo, setCasoPruebaTecnicaActivo] = useState(false);
+  const [origenFormulario, setOrigenFormulario] = useState<OrigenFormulario>({ tipo: 'manual' });
   const [errorFormulario, setErrorFormulario] = useState<string | null>(null);
   const [resultadoExperimental, setResultadoExperimental] =
     useState<ResultadoCalculoExperimental | null>(null);
+
+  // Estado del módulo «Demostración desde PDF ficticio»
+  const [nombreArchivoPdf, setNombreArchivoPdf] = useState<string | null>(null);
+  const [leyendoPdf, setLeyendoPdf] = useState(false);
+  const [errorLecturaPdf, setErrorLecturaPdf] = useState<string | null>(null);
+  const [extraccionPdf, setExtraccionPdf] = useState<ResultadoExtraccionPdf | null>(null);
+  const [pdfRevisadoConfirmado, setPdfRevisadoConfirmado] = useState(false);
 
   const cargarYVerificarPaquete = useCallback(async (signal?: AbortSignal) => {
     setEstadoPaquete('verificando');
@@ -221,6 +250,12 @@ export default function LaboratorioIAView({
     setResultadoVerificacion(null);
     setPaqueteModelo(null);
     setCasoPruebaTecnicaActivo(false);
+    setOrigenFormulario({ tipo: 'manual' });
+    setNombreArchivoPdf(null);
+    setLeyendoPdf(false);
+    setErrorLecturaPdf(null);
+    setExtraccionPdf(null);
+    setPdfRevisadoConfirmado(false);
     setResultadoExperimental(null);
     setErrorFormulario(null);
 
@@ -322,21 +357,28 @@ export default function LaboratorioIAView({
       ? `${EXPERIMENTO_RCHOP.avisoEducativoBase}. Error al verificar el modelo local`
       : `${EXPERIMENTO_RCHOP.avisoEducativoBase}. Verificando paquete local para demostración académica`;
 
+  const todasLas26VariablesVacias = useMemo(() => {
+    if (!camposFormulario.length) return true;
+    return camposFormulario.every((campo) => {
+      if (campo.esCategorico) {
+        return (indicesCategoricos[campo.nombre] ?? '') === '';
+      }
+      return (borradoresNumericos[campo.nombre] ?? '').trim() === '';
+    });
+  }, [camposFormulario, indicesCategoricos, borradoresNumericos]);
+
   const marcarCampoModificado = () => {
     setCasoPruebaTecnicaActivo(false);
-    setResultadoExperimental((prev) =>
-      prev && prev.comparacionPruebaTecnica
-        ? { ...prev, comparacionPruebaTecnica: null }
-        : prev
-    );
+    setOrigenFormulario({ tipo: 'manual' });
+    setErrorFormulario(null);
+    setResultadoExperimental(null);
   };
 
-  const limpiarCamposANull = () => {
-    if (!paqueteModelo) return;
+  const reiniciarBorradoresFormulario = (paquete: PaqueteModeloNeutropenia) => {
     const numericosVacios: Record<string, string> = {};
     const categoricosVacios: Record<string, string> = {};
-    for (const nombre of paqueteModelo.input_columns) {
-      if (paqueteModelo.preprocessor.categorical.includes(nombre)) {
+    for (const nombre of paquete.input_columns) {
+      if (paquete.preprocessor.categorical.includes(nombre)) {
         categoricosVacios[nombre] = '';
       } else {
         numericosVacios[nombre] = '';
@@ -344,7 +386,13 @@ export default function LaboratorioIAView({
     }
     setBorradoresNumericos(numericosVacios);
     setIndicesCategoricos(categoricosVacios);
+  };
+
+  const limpiarCamposANull = () => {
+    if (!paqueteModelo) return;
+    reiniciarBorradoresFormulario(paqueteModelo);
     setCasoPruebaTecnicaActivo(false);
+    setOrigenFormulario({ tipo: 'manual' });
     setErrorFormulario(null);
     setResultadoExperimental(null);
   };
@@ -390,6 +438,95 @@ export default function LaboratorioIAView({
     setBorradoresNumericos(numericosPrueba);
     setIndicesCategoricos(categoricosPrueba);
     setCasoPruebaTecnicaActivo(true);
+    setOrigenFormulario({ tipo: 'test_vector' });
+    setErrorFormulario(null);
+    setResultadoExperimental(null);
+  };
+
+  const manejarDescargarPdfDemo = () => {
+    if (!formularioHabilitado || !paqueteModelo) return;
+    descargarPdfFicticioDemo(paqueteModelo);
+  };
+
+  const manejarSeleccionArchivoPdf = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const archivo = e.target.files?.[0];
+    e.target.value = '';
+    if (!archivo || !formularioHabilitado || !paqueteModelo) return;
+
+    setLeyendoPdf(true);
+    setNombreArchivoPdf(archivo.name);
+    setErrorLecturaPdf(null);
+    setExtraccionPdf(null);
+    setPdfRevisadoConfirmado(false);
+
+    // Exigir revisión antes del cálculo: limpiar estado previo del formulario al cargar nuevo PDF
+    reiniciarBorradoresFormulario(paqueteModelo);
+    setCasoPruebaTecnicaActivo(false);
+    setOrigenFormulario({ tipo: 'manual' });
+    setErrorFormulario(null);
+    setResultadoExperimental(null);
+
+    try {
+      const resultado = await extraerYParsearArchivoPdf(archivo, paqueteModelo);
+      setExtraccionPdf(resultado);
+      if (resultado.errorGeneral) {
+        setErrorLecturaPdf(resultado.errorGeneral);
+      }
+    } catch (err) {
+      setErrorLecturaPdf(
+        err instanceof Error
+          ? err.message
+          : 'No se pudo leer el archivo PDF seleccionado en el navegador.'
+      );
+    } finally {
+      setLeyendoPdf(false);
+    }
+  };
+
+  const manejarRevisarYUsarPdf = () => {
+    if (!formularioHabilitado || !paqueteModelo || !extraccionPdf || !extraccionPdf.puedeRevisarYUsar) {
+      return;
+    }
+
+    const numericosPdf: Record<string, string> = {};
+    const categoricosPdf: Record<string, string> = {};
+
+    for (const campo of camposFormulario) {
+      const valor = extraccionPdf.registro[campo.nombre];
+      if (campo.esCategorico) {
+        if (valor === null || valor === undefined) {
+          categoricosPdf[campo.nombre] = '';
+        } else {
+          const idx = campo.categorias.findIndex((cat) => Object.is(cat, valor));
+          if (idx === -1) {
+            setErrorFormulario(
+              `El valor extraído en "${campo.nombre}" no pertenece al catálogo del paquete.`
+            );
+            return;
+          }
+          categoricosPdf[campo.nombre] = String(idx);
+        }
+      } else {
+        if (valor === null || valor === undefined) {
+          numericosPdf[campo.nombre] = '';
+        } else if (typeof valor === 'number' && Number.isFinite(valor)) {
+          numericosPdf[campo.nombre] = String(valor);
+        } else {
+          setErrorFormulario(`El valor numérico extraído en "${campo.nombre}" no es válido.`);
+          return;
+        }
+      }
+    }
+
+    setBorradoresNumericos(numericosPdf);
+    setIndicesCategoricos(categoricosPdf);
+    setPdfRevisadoConfirmado(true);
+    setCasoPruebaTecnicaActivo(false);
+    setOrigenFormulario({
+      tipo: 'pdf',
+      nombreArchivo: nombreArchivoPdf ?? 'documento.pdf',
+      coincideVectorReferencia: extraccionPdf.coincideVectorReferencia,
+    });
     setErrorFormulario(null);
     setResultadoExperimental(null);
   };
@@ -445,8 +582,17 @@ export default function LaboratorioIAView({
         }
       }
 
+      if (camposIngresados === 0) {
+        setResultadoExperimental(null);
+        setErrorFormulario(
+          'No se puede calcular cuando las 26 variables están vacías (null). Revise los datos de un PDF, cargue el caso de prueba técnica o ingrese al menos una variable.'
+        );
+        return;
+      }
+
       const puntaje = puntuar(paqueteModelo, registro);
       let comparacionPruebaTecnica: ComparacionPruebaTecnica | null = null;
+      let verificacionPdf: VerificacionImportacionPdf | null = null;
 
       if (casoPruebaTecnicaActivo && paqueteModelo.test_vectors?.[0]) {
         const referencia = paqueteModelo.test_vectors[0].keras_score;
@@ -456,6 +602,20 @@ export default function LaboratorioIAView({
           diferenciaAbsoluta,
           superada: diferenciaAbsoluta <= 0.00001,
         };
+      } else if (
+        origenFormulario.tipo === 'pdf' &&
+        origenFormulario.coincideVectorReferencia &&
+        paqueteModelo.test_vectors?.[0]
+      ) {
+        const referencia = paqueteModelo.test_vectors[0].keras_score;
+        const diferenciaAbsoluta = Math.abs(puntaje - referencia);
+        if (diferenciaAbsoluta <= 1e-5) {
+          verificacionPdf = {
+            verificada: true,
+            referencia,
+            diferenciaAbsoluta,
+          };
+        }
       }
 
       setResultadoExperimental({
@@ -464,6 +624,7 @@ export default function LaboratorioIAView({
         camposIngresados,
         totalCampos: camposFormulario.length,
         comparacionPruebaTecnica,
+        verificacionPdf,
       });
     } catch (err) {
       setResultadoExperimental(null);
@@ -1106,6 +1267,282 @@ export default function LaboratorioIAView({
             </div>
           )}
 
+          {/* Bloque visible al principio del módulo del motor: Demostración desde PDF ficticio */}
+          <div
+            id="ai-lab-pdf-demo-section"
+            aria-label="Demostración desde PDF ficticio"
+            className="bg-[#0B1120] border border-[#22D3EE]/30 rounded-xl p-4 sm:p-5 space-y-4"
+          >
+            <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4 border-b border-[#1F2937] pb-4">
+              <div className="space-y-1 max-w-3xl">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-[#9CA3AF]">
+                  <span className="inline-flex items-center gap-1.5 text-[#22D3EE] font-semibold">
+                    <FileText className="w-4 h-4" aria-hidden="true" />
+                    Demostración desde PDF ficticio
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>Extracción real en navegador (pdfjs-dist)</span>
+                  <span aria-hidden="true">·</span>
+                  <span>Sin Gemini, Supabase ni guardado de archivos</span>
+                </div>
+                <h4 className="text-base font-bold text-[#F3F4F6]">
+                  Demostración desde PDF ficticio
+                </h4>
+                <p className="text-xs text-[#9CA3AF] leading-relaxed">
+                  Flujo local: descargue el PDF ficticio de demostración (caso sintético sin
+                  significado clínico) y vuelva a seleccionarlo para extraer texto real de todas sus
+                  páginas, revisar las 26 variables y trasladarlas al formulario antes de calcular.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  id="ai-lab-download-demo-pdf-btn"
+                  type="button"
+                  onClick={manejarDescargarPdfDemo}
+                  disabled={!formularioHabilitado}
+                  className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-[#131B2E] hover:bg-[#1F2937] disabled:opacity-40 disabled:cursor-not-allowed border border-[#22D3EE]/35 text-xs font-semibold text-[#22D3EE] transition whitespace-nowrap"
+                >
+                  <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                  Descargar PDF ficticio de demostración
+                </button>
+
+                <label
+                  htmlFor="ai-lab-pdf-file-input"
+                  className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border text-xs font-semibold transition whitespace-nowrap ${
+                    formularioHabilitado && !leyendoPdf
+                      ? 'bg-[#22D3EE] hover:bg-[#06B6D4] border-[#22D3EE] text-[#0B1120] cursor-pointer'
+                      : 'bg-[#131B2E] border-[#1F2937] text-[#6B7280] opacity-50 cursor-not-allowed'
+                  }`}
+                >
+                  <FileUp className="w-3.5 h-3.5" aria-hidden="true" />
+                  {leyendoPdf ? 'Extrayendo texto...' : 'Seleccionar PDF ficticio'}
+                </label>
+                <input
+                  id="ai-lab-pdf-file-input"
+                  type="file"
+                  accept="application/pdf"
+                  disabled={!formularioHabilitado || leyendoPdf}
+                  onChange={manejarSeleccionArchivoPdf}
+                  className="sr-only"
+                />
+              </div>
+            </div>
+
+            {/* Pasos y estado del flujo PDF -> 26 variables -> revisión -> cálculo */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs">
+              <div className="bg-[#131B2E] border border-[#1F2937] rounded-lg px-3 py-2 space-y-0.5">
+                <span className="block text-[11px] text-[#9CA3AF]">1. Lectura PDF (pdfjs-dist)</span>
+                <span className="block font-semibold text-[#F3F4F6] truncate">
+                  {leyendoPdf
+                    ? 'Leyendo páginas...'
+                    : nombreArchivoPdf
+                      ? `${nombreArchivoPdf} (${extraccionPdf?.totalPaginas ?? 0} pág.)`
+                      : 'Esperando archivo PDF'}
+                </span>
+              </div>
+              <div className="bg-[#131B2E] border border-[#1F2937] rounded-lg px-3 py-2 space-y-0.5">
+                <span className="block text-[11px] text-[#9CA3AF]">2. Extracción (26 variables)</span>
+                <span className="block font-semibold font-mono tabular-nums text-[#22D3EE]">
+                  {extraccionPdf
+                    ? extraccionPdf.textoDetectado
+                      ? `${extraccionPdf.encontradasCount}/26 extraídas · ${extraccionPdf.faltantesCount} null`
+                      : 'Sin texto (requiere OCR)'
+                    : 'Pendiente'}
+                </span>
+              </div>
+              <div className="bg-[#131B2E] border border-[#1F2937] rounded-lg px-3 py-2 space-y-0.5">
+                <span className="block text-[11px] text-[#9CA3AF]">3. Revisión obligatoria</span>
+                <span
+                  className={`block font-semibold ${
+                    pdfRevisadoConfirmado
+                      ? 'text-emerald-300'
+                      : extraccionPdf?.puedeRevisarYUsar
+                        ? 'text-amber-300'
+                        : 'text-[#9CA3AF]'
+                  }`}
+                >
+                  {pdfRevisadoConfirmado
+                    ? 'Revisado y cargado al formulario'
+                    : extraccionPdf?.puedeRevisarYUsar
+                      ? 'Pendiente de revisión'
+                      : 'Sin datos listos'}
+                </span>
+              </div>
+              <div className="bg-[#131B2E] border border-[#1F2937] rounded-lg px-3 py-2 space-y-0.5">
+                <span className="block text-[11px] text-[#9CA3AF]">4. Inferencia local</span>
+                <span className="block font-semibold text-[#F3F4F6]">
+                  {resultadoExperimental && origenFormulario.tipo === 'pdf'
+                    ? 'Puntaje calculado manualmente'
+                    : 'Requiere pulsar Calcular'}
+                </span>
+              </div>
+            </div>
+
+            {/* Error de PDF escaneado / sin texto o fallo de lectura */}
+            {errorLecturaPdf && (
+              <div
+                id="ai-lab-pdf-error"
+                role="alert"
+                className="bg-red-950/35 border border-red-500/40 rounded-lg px-4 py-3 text-xs text-red-200 flex items-start gap-2.5"
+              >
+                <XCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" aria-hidden="true" />
+                <div className="space-y-1">
+                  <p className="font-bold text-red-300">{errorLecturaPdf}</p>
+                  <p className="text-red-200/80">
+                    No se trasladaron datos al formulario ni se ejecutó cálculo alguno.
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {/* Avisos de validación, conflictos o faltantes y tabla de 26 variables */}
+            {extraccionPdf && extraccionPdf.textoDetectado && (
+              <div className="space-y-3">
+                {(extraccionPdf.conflictosCount > 0 || extraccionPdf.invalidasCount > 0) && (
+                  <div
+                    id="ai-lab-pdf-validation-alert"
+                    role="alert"
+                    className="bg-red-950/35 border border-red-500/40 rounded-lg px-4 py-3 text-xs text-red-200 space-y-1"
+                  >
+                    <p className="font-bold text-red-300">
+                      Se detectaron{' '}
+                      <span className="font-mono tabular-nums">
+                        {extraccionPdf.conflictosCount}
+                      </span>{' '}
+                      conflictos y{' '}
+                      <span className="font-mono tabular-nums">
+                        {extraccionPdf.invalidasCount}
+                      </span>{' '}
+                      valores con tipo o categoría inválida.
+                    </p>
+                    <p>
+                      Corrija el PDF antes de continuar: no se permite usar datos con conflictos o
+                      categorías fuera del paquete.
+                    </p>
+                  </div>
+                )}
+
+                {extraccionPdf.noNulasCount === 0 &&
+                  extraccionPdf.conflictosCount === 0 &&
+                  extraccionPdf.invalidasCount === 0 && (
+                    <div
+                      role="alert"
+                      className="bg-amber-950/30 border border-amber-500/40 rounded-lg px-4 py-3 text-xs text-amber-200"
+                    >
+                      No se encontró ninguna variable válida con valor no nulo en el PDF (las 26
+                      variables permanecen vacías como <code className="font-mono">null</code>).
+                    </div>
+                  )}
+
+                {extraccionPdf.faltantesCount > 0 && (
+                  <div
+                    id="ai-lab-pdf-missing-notice"
+                    role="status"
+                    className="bg-[#1A1610] border border-amber-500/35 rounded-lg px-4 py-2.5 flex items-start gap-2 text-xs text-amber-200"
+                  >
+                    <AlertTriangle
+                      className="w-4 h-4 text-amber-400 shrink-0 mt-0.5"
+                      aria-hidden="true"
+                    />
+                    <span>
+                      <strong>Aviso de faltantes:</strong>{' '}
+                      <span className="font-mono tabular-nums">
+                        {extraccionPdf.faltantesCount}
+                      </span>{' '}
+                      de 26 variables no aparecen en el PDF y se conservarán como{' '}
+                      <code className="font-mono text-[#22D3EE]">null</code> (sin sustituir por 0).
+                    </span>
+                  </div>
+                )}
+
+                {/* Tabla de las 26 variables extraídas */}
+                <div className="border border-[#1F2937] rounded-lg overflow-hidden">
+                  <div className="max-h-72 overflow-y-auto">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead className="sticky top-0 bg-[#131B2E] border-b border-[#1F2937] text-[#9CA3AF]">
+                        <tr>
+                          <th className="py-2 px-3 font-semibold">Variable (26)</th>
+                          <th className="py-2 px-3 font-semibold">Valor extraído</th>
+                          <th className="py-2 px-3 font-semibold whitespace-nowrap">Página</th>
+                          <th className="py-2 px-3 font-semibold">Fragmento fuente</th>
+                          <th className="py-2 px-3 font-semibold whitespace-nowrap">Estado</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#1F2937] bg-[#0B1120]">
+                        {extraccionPdf.filas.map((fila) => (
+                          <tr key={fila.nombre} className="align-top">
+                            <td className="py-2 px-3 font-mono text-[#F3F4F6]">
+                              <div>
+                                {fila.orden + 1}. {fila.nombre}
+                              </div>
+                              <div className="text-[10px] text-[#6B7280]">{fila.alias}</div>
+                            </td>
+                            <td className="py-2 px-3 font-mono tabular-nums">
+                              {fila.valor === null ? (
+                                <span className="text-[#6B7280]">null</span>
+                              ) : (
+                                <span className="text-[#22D3EE]">
+                                  {JSON.stringify(fila.valor)}{' '}
+                                  <span className="text-[10px] text-[#9CA3AF]">
+                                    ({typeof fila.valor === 'number' ? 'número' : 'texto'})
+                                  </span>
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-2 px-3 font-mono tabular-nums text-[#9CA3AF] whitespace-nowrap">
+                              {fila.pagina !== null ? `Pág. ${fila.pagina}` : '—'}
+                            </td>
+                            <td className="py-2 px-3 font-mono text-[11px] text-[#9CA3AF] max-w-xs break-all">
+                              {fila.fragmentoFuente ?? '—'}
+                              {fila.detalleError && (
+                                <div className="text-red-300 mt-0.5">{fila.detalleError}</div>
+                              )}
+                            </td>
+                            <td className="py-2 px-3 whitespace-nowrap">
+                              {fila.estado === 'extraido' && (
+                                <span className="text-emerald-300 font-semibold">Extraído</span>
+                              )}
+                              {fila.estado === 'faltante' && (
+                                <span className="text-amber-300 font-semibold">
+                                  Faltante (null)
+                                </span>
+                              )}
+                              {fila.estado === 'conflicto' && (
+                                <span className="text-red-300 font-semibold">Conflicto</span>
+                              )}
+                              {fila.estado === 'invalido' && (
+                                <span className="text-red-300 font-semibold">Inválido</span>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                {/* Acción obligatoria de revisión manual antes de pasar al formulario */}
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
+                  <p className="text-xs text-[#9CA3AF]">
+                    La carga del PDF no ejecuta inferencia automática. Revise la tabla y traslade los
+                    valores al formulario para editarlos o calcular.
+                  </p>
+                  <button
+                    id="ai-lab-apply-pdf-btn"
+                    type="button"
+                    onClick={manejarRevisarYUsarPdf}
+                    disabled={!formularioHabilitado || !extraccionPdf.puedeRevisarYUsar}
+                    className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-[#131B2E] hover:bg-[#1F2937] disabled:opacity-40 disabled:cursor-not-allowed border border-[#22D3EE]/50 text-xs font-bold text-[#22D3EE] transition whitespace-nowrap shrink-0"
+                  >
+                    <FileCheck2 className="w-4 h-4" aria-hidden="true" />
+                    Revisar y usar datos del PDF
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
           {/* Formulario de 26 campos para casos ficticios */}
           <form onSubmit={manejarCalcularPuntaje} className="space-y-5">
             <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-[#0B1120] border border-[#1F2937] rounded-lg px-4 py-3 text-xs text-[#9CA3AF]">
@@ -1242,14 +1679,15 @@ export default function LaboratorioIAView({
 
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
                   <p className="text-xs text-[#9CA3AF]">
-                    Al calcular, se ejecuta únicamente{' '}
-                    <code className="font-mono text-[#D1D5DB]">puntuar</code> en su navegador sin
-                    enviar datos a servicios externos.
+                    {todasLas26VariablesVacias
+                      ? 'Las 26 variables están vacías (null): revise un PDF, cargue la prueba técnica o ingrese al menos un campo antes de calcular.'
+                      : 'Al calcular, se ejecuta únicamente puntuar sobre los valores revisados en su navegador sin guardar documentos ni consultar pacientes.'}
                   </p>
                   <button
                     id="ai-lab-score-btn"
                     type="submit"
-                    className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-[#22D3EE] hover:bg-[#06B6D4] text-[#0B1120] font-bold text-xs sm:text-sm transition whitespace-nowrap shrink-0"
+                    disabled={todasLas26VariablesVacias}
+                    className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-[#22D3EE] hover:bg-[#06B6D4] disabled:opacity-40 disabled:cursor-not-allowed text-[#0B1120] font-bold text-xs sm:text-sm transition whitespace-nowrap shrink-0"
                   >
                     <Calculator className="w-4 h-4" aria-hidden="true" />
                     Calcular puntaje experimental
@@ -1285,11 +1723,62 @@ export default function LaboratorioIAView({
                     <span>Puntaje experimental no calibrado</span>
                   </div>
                   <p className="text-xs text-[#D1D5DB] leading-relaxed">
-                    No representa una probabilidad clínica ni debe utilizarse para recomendar
-                    tratamientos o tomar decisiones médicas.
+                    No representa porcentaje de riesgo, probabilidad clínica ni diagnóstico, y no
+                    debe utilizarse para recomendar tratamientos.
                   </p>
                 </div>
               </div>
+
+              {/* Verificación exclusiva cuando se extrajeron 26 valores de PDF iguales al vector de referencia y la diferencia es <= 1e-5 */}
+              {resultadoExperimental.verificacionPdf?.verificada && (
+                <div
+                  id="ai-lab-pdf-verified-banner"
+                  className="border-t border-[#1F2937] pt-4 space-y-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="space-y-0.5">
+                      <p className="text-xs font-bold text-[#F3F4F6]">
+                        Comprobación de extremo a extremo desde PDF (ejemplo sintético, sin
+                        significado clínico)
+                      </p>
+                      <p className="text-xs text-[#9CA3AF]">
+                        Los 26 valores extraídos del PDF coinciden con el vector de referencia y la
+                        salida de <code className="font-mono">puntuar</code> coincide dentro de
+                        1e-5.
+                      </p>
+                    </div>
+                    <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/35 text-xs font-bold text-emerald-300">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-400" aria-hidden="true" />
+                      Importación PDF verificada
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div className="bg-[#131B2E] border border-[#1F2937] rounded-lg p-3 space-y-1">
+                      <span className="block text-[11px] text-[#9CA3AF]">Puntaje calculado</span>
+                      <span className="block text-sm font-bold font-mono tabular-nums text-[#F3F4F6] break-all">
+                        {String(resultadoExperimental.puntaje)}
+                      </span>
+                    </div>
+                    <div className="bg-[#131B2E] border border-[#1F2937] rounded-lg p-3 space-y-1">
+                      <span className="block text-[11px] text-[#9CA3AF]">
+                        Referencia (test_vectors[0].keras_score)
+                      </span>
+                      <span className="block text-sm font-bold font-mono tabular-nums text-[#22D3EE] break-all">
+                        {String(resultadoExperimental.verificacionPdf.referencia)}
+                      </span>
+                    </div>
+                    <div className="bg-[#131B2E] border border-[#1F2937] rounded-lg p-3 space-y-1">
+                      <span className="block text-[11px] text-[#9CA3AF]">
+                        Diferencia absoluta (≤ 1e-5)
+                      </span>
+                      <span className="block text-sm font-bold font-mono tabular-nums text-emerald-300 break-all">
+                        {resultadoExperimental.verificacionPdf.diferenciaAbsoluta.toExponential(4)}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              )}
 
               {/* Comparación cuando se calcula exactamente el caso de prueba técnica (test_vectors[0]) */}
               {resultadoExperimental.comparacionPruebaTecnica && (
