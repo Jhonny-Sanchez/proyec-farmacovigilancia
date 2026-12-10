@@ -4,6 +4,7 @@
  */
 
 import { jsPDF } from 'jspdf';
+import type { CategoriaDocIA } from '../types';
 import type {
   PaqueteModeloNeutropenia,
   RegistroEntradaNeutropenia,
@@ -12,11 +13,28 @@ import type {
 
 export const MENSAJE_PDF_SIN_TEXTO_OCR = 'Se requiere OCR; esta demo admite PDF con texto';
 
-export type EstadoVariablePdf = 'extraido' | 'faltante' | 'conflicto' | 'invalido';
+export type EstadoVariablePdf =
+  | 'extraido'
+  | 'candidato_revisar'
+  | 'faltante'
+  | 'conflicto'
+  | 'invalido';
+
+export type OrigenVariablePdf = 'clave_exacta' | 'alias_field' | 'candidato_etiqueta';
 
 export interface PaginaLineasPdf {
   pagina: number;
   lineas: string[];
+}
+
+export interface FuenteVariablePdf {
+  categoria?: CategoriaDocIA;
+  id_documento?: string;
+  nombre_archivo: string;
+  pagina: number;
+  fragmento: string;
+  valor: ValorEntradaNeutropenia;
+  origenTipo: OrigenVariablePdf;
 }
 
 export interface FilaExtraccionVariablePdf {
@@ -28,6 +46,8 @@ export interface FilaExtraccionVariablePdf {
   fragmentoFuente: string | null;
   estado: EstadoVariablePdf;
   detalleError: string | null;
+  origenTipo?: OrigenVariablePdf | null;
+  fuentes?: FuenteVariablePdf[];
 }
 
 export interface ResultadoExtraccionPdf {
@@ -36,6 +56,7 @@ export interface ResultadoExtraccionPdf {
   errorGeneral: string | null;
   filas: FilaExtraccionVariablePdf[];
   encontradasCount: number;
+  candidatosCount: number;
   noNulasCount: number;
   faltantesCount: number;
   conflictosCount: number;
@@ -43,6 +64,33 @@ export interface ResultadoExtraccionPdf {
   registro: RegistroEntradaNeutropenia;
   puedeRevisarYUsar: boolean;
   coincideVectorReferencia: boolean;
+}
+
+export interface DocumentoPaginasPdfEntrada {
+  categoria: CategoriaDocIA;
+  id_documento: string;
+  nombre_archivo: string;
+  paginas: PaginaLineasPdf[];
+  errorLectura?: string | null;
+}
+
+export interface ResultadoExtraccionMultiDoc {
+  totalDocumentos: number;
+  documentosConTexto: number;
+  documentosSinTexto: string[];
+  documentosConError: Array<{ nombre_archivo: string; error: string }>;
+  requiereOCR: boolean;
+  errorLectura: boolean;
+  errorGeneral: string | null;
+  filas: FilaExtraccionVariablePdf[];
+  encontradasCount: number;
+  candidatosCount: number;
+  noNulasCount: number;
+  faltantesCount: number;
+  conflictosCount: number;
+  invalidasCount: number;
+  registro: RegistroEntradaNeutropenia;
+  estadoSugerido: 'error_lectura' | 'requiere_OCR' | 'datos_insuficientes' | 'pendiente_revision';
 }
 
 export interface ItemTextoPdfMin {
@@ -112,24 +160,24 @@ export function reconstruirLineasDeItemsPdf(items: ItemTextoPdfMin[]): string[] 
 }
 
 /**
- * Construye las líneas del PDF ficticio de demostración a partir de test_vectors[0].input.
+ * Construye las líneas del PDF ficticio de demostración a partir de un vector de entrada.
  * Usa alias estables field_0..field_25 = JSON.stringify(valor) para evitar que Helvetica corrompa
  * caracteres Unicode presentes en las claves originales de input_columns (como （, ）, ，, ℃).
  */
-export function construirLineasPdfDemo(paquete: PaqueteModeloNeutropenia): string[] {
-  const vectorRef = paquete.test_vectors?.[0]?.input;
-  if (!vectorRef) {
-    throw new Error('El paquete no contiene test_vectors[0].input para generar el PDF.');
-  }
-
+export function construirLineasPdfDesdeVector(
+  paquete: PaqueteModeloNeutropenia,
+  vectorInput: RegistroEntradaNeutropenia,
+  titulo = 'CASO FICTICIO / PRUEBA TÉCNICA SIN SIGNIFICADO CLÍNICO',
+  subtitulo = 'Demostración local: R-CHOP Ciclo 4. No usar en decisiones clínicas.'
+): string[] {
   const lineas: string[] = [
-    'CASO FICTICIO / PRUEBA TÉCNICA SIN SIGNIFICADO CLÍNICO',
-    'Demostración local: R-CHOP Ciclo 4 (test_vectors[0].input). No usar en decisiones clínicas.',
+    titulo,
+    subtitulo,
     'Formato estable (alias field_0..field_25 = JSON.stringify(valor)):',
   ];
 
   paquete.input_columns.forEach((col, index) => {
-    const valor = Object.prototype.hasOwnProperty.call(vectorRef, col) ? vectorRef[col] : null;
+    const valor = Object.prototype.hasOwnProperty.call(vectorInput, col) ? vectorInput[col] : null;
     lineas.push(`field_${index} = ${JSON.stringify(valor)}`);
   });
 
@@ -137,10 +185,26 @@ export function construirLineasPdfDemo(paquete: PaqueteModeloNeutropenia): strin
 }
 
 /**
- * Genera los bytes reales de un PDF con jsPDF (fuente Helvetica pequeña, ajuste de ancho y múltiples páginas).
+ * Construye las líneas del PDF ficticio de demostración a partir de test_vectors[0].input.
  */
-export function generarPdfFicticioBytes(paquete: PaqueteModeloNeutropenia): Uint8Array {
-  const lineasBase = construirLineasPdfDemo(paquete);
+export function construirLineasPdfDemo(paquete: PaqueteModeloNeutropenia): string[] {
+  const vectorRef = paquete.test_vectors?.[0]?.input;
+  if (!vectorRef) {
+    throw new Error('El paquete no contiene test_vectors[0].input para generar el PDF.');
+  }
+
+  return construirLineasPdfDesdeVector(
+    paquete,
+    vectorRef,
+    'CASO FICTICIO / PRUEBA TÉCNICA SIN SIGNIFICADO CLÍNICO',
+    'Demostración local: R-CHOP Ciclo 4 (test_vectors[0].input). No usar en decisiones clínicas.'
+  );
+}
+
+/**
+ * Genera los bytes reales de un PDF con jsPDF a partir de líneas arbitrarias.
+ */
+export function generarPdfDesdeLineasBytes(lineasBase: string[]): Uint8Array {
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
 
   const margenX = 14;
@@ -154,7 +218,8 @@ export function generarPdfFicticioBytes(paquete: PaqueteModeloNeutropenia): Uint
   doc.setFontSize(10);
   let y = margenSuperior;
 
-  const tituloEnvuelto = doc.splitTextToSize(lineasBase[0], anchoUtil) as string[];
+  const primera = lineasBase[0] ?? 'DOCUMENTO SINTÉTICO';
+  const tituloEnvuelto = doc.splitTextToSize(primera, anchoUtil) as string[];
   for (const lineaTitulo of tituloEnvuelto) {
     doc.text(lineaTitulo, margenX, y);
     y += 5.5;
@@ -182,6 +247,13 @@ export function generarPdfFicticioBytes(paquete: PaqueteModeloNeutropenia): Uint
 }
 
 /**
+ * Genera los bytes reales de un PDF con jsPDF (fuente Helvetica pequeña, ajuste de ancho y múltiples páginas).
+ */
+export function generarPdfFicticioBytes(paquete: PaqueteModeloNeutropenia): Uint8Array {
+  return generarPdfDesdeLineasBytes(construirLineasPdfDemo(paquete));
+}
+
+/**
  * Genera y descarga en el navegador el PDF ficticio de demostración.
  */
 export function descargarPdfFicticioDemo(
@@ -205,47 +277,100 @@ export function descargarPdfFicticioDemo(
 interface CoincidenciaClave {
   colName: string;
   valorRaw: string;
+  origenTipo: OrigenVariablePdf;
 }
 
 const REGEX_ALIAS_ESTABLE = /^(field_([0-9]|[1-9][0-9]+))\s*=(.*)$/;
 const REGEX_NUMERO_FINITO = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
 
-function detectarClaveYValorEnLinea(
+// Etiquetas directas permitidas SOLO como candidatos a revisar (sin asumir unidades ni ciclo)
+const REGEX_CANDIDATO_EDAD =
+  /^edad(?:\s*\([^)]*\))?\s*(?::|=|\s)\s*([+-]?(?:\d+\.?\d*|\.\d+))(?:\s*(?:años?|anos?|a\.?))?$/i;
+const REGEX_CANDIDATO_ECOG =
+  /^(?:ps\s+)?ecog\s*(?::|=|\s)\s*([+-]?(?:\d+\.?\d*|\.\d+))$/i;
+const REGEX_CANDIDATO_LDH =
+  /^ldh(?:\s*(?:serica|sérica|basal|total))?(?:\s*\([^)]*\))?\s*(?::|=|\s)\s*([+-]?(?:\d+\.?\d*|\.\d+))(?:\s*(?:u\/l|ui\/l))?$/i;
+
+function detectarCoincidenciasEnLinea(
   linea: string,
   columnasOrdenadasDesc: Array<{ nombre: string; indice: number }>,
   inputColumns: string[]
-): CoincidenciaClave | null {
+): CoincidenciaClave[] {
   const lineaTrim = linea.trim();
-  if (!lineaTrim) return null;
+  if (!lineaTrim) return [];
 
   // 1. Verificar únicamente los alias estables field_0..field_25
   const matchAlias = REGEX_ALIAS_ESTABLE.exec(lineaTrim);
   if (matchAlias) {
     const idx = Number(matchAlias[2]);
     if (Number.isInteger(idx) && idx >= 0 && idx < inputColumns.length) {
-      return {
-        colName: inputColumns[idx],
-        valorRaw: matchAlias[3],
-      };
+      return [
+        {
+          colName: inputColumns[idx],
+          valorRaw: matchAlias[3],
+          origenTipo: 'alias_field',
+        },
+      ];
     }
-    return null;
+    return [];
   }
 
-  // 2. Verificar claves exactas de paquete.input_columns (las más largas primero para manejar '=' interno)
+  // 2. Verificar claves exactas de paquete.input_columns (las más largas primero)
   for (const col of columnasOrdenadasDesc) {
     if (lineaTrim.startsWith(col.nombre)) {
       const resto = lineaTrim.slice(col.nombre.length);
       const matchIgual = /^\s*=(.*)$/.exec(resto);
       if (matchIgual) {
-        return {
-          colName: col.nombre,
-          valorRaw: matchIgual[1],
-        };
+        return [
+          {
+            colName: col.nombre,
+            valorRaw: matchIgual[1],
+            origenTipo: 'clave_exacta',
+          },
+        ];
       }
     }
   }
 
-  return null;
+  // 3. Etiquetas directas Edad / ECOG / LDH exclusivamente como candidatos a revisar
+  const segmentos = lineaTrim
+    .split(/[;|]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const candidatos: CoincidenciaClave[] = [];
+  for (const seg of segmentos) {
+    const mEdad = REGEX_CANDIDATO_EDAD.exec(seg);
+    if (mEdad && inputColumns.includes('age')) {
+      candidatos.push({
+        colName: 'age',
+        valorRaw: mEdad[1],
+        origenTipo: 'candidato_etiqueta',
+      });
+      continue;
+    }
+
+    const mEcog = REGEX_CANDIDATO_ECOG.exec(seg);
+    if (mEcog && inputColumns.includes('ecog')) {
+      candidatos.push({
+        colName: 'ecog',
+        valorRaw: mEcog[1],
+        origenTipo: 'candidato_etiqueta',
+      });
+      continue;
+    }
+
+    const mLdh = REGEX_CANDIDATO_LDH.exec(seg);
+    if (mLdh && inputColumns.includes('ldh')) {
+      candidatos.push({
+        colName: 'ldh',
+        valorRaw: mLdh[1],
+        origenTipo: 'candidato_etiqueta',
+      });
+    }
+  }
+
+  return candidatos;
 }
 
 function parsearYValidarValor(
@@ -330,9 +455,122 @@ function parsearYValidarValor(
   return { ok: true, valor: numero };
 }
 
+function crearFilasIniciales(paquete: PaqueteModeloNeutropenia): FilaExtraccionVariablePdf[] {
+  return paquete.input_columns.map((nombre, orden) => ({
+    orden,
+    nombre,
+    alias: `field_${orden}`,
+    valor: null,
+    pagina: null,
+    fragmentoFuente: null,
+    estado: 'faltante',
+    detalleError: null,
+    origenTipo: null,
+    fuentes: [],
+  }));
+}
+
+function aplicarPaginasSobreFilas(
+  paquete: PaqueteModeloNeutropenia,
+  paginas: PaginaLineasPdf[],
+  filas: FilaExtraccionVariablePdf[],
+  indicePorNombre: Map<string, number>,
+  columnasOrdenadasDesc: Array<{ nombre: string; indice: number }>,
+  metaDocumento?: { categoria?: CategoriaDocIA; id_documento?: string; nombre_archivo: string }
+): void {
+  const etiquetaArchivo = metaDocumento?.nombre_archivo;
+
+  for (const paginaObj of paginas) {
+    for (const linea of paginaObj.lineas) {
+      const coincidencias = detectarCoincidenciasEnLinea(
+        linea,
+        columnasOrdenadasDesc,
+        paquete.input_columns
+      );
+      if (coincidencias.length === 0) continue;
+
+      for (const coincidencia of coincidencias) {
+        const idxFila = indicePorNombre.get(coincidencia.colName);
+        if (idxFila === undefined) continue;
+
+        const fila = filas[idxFila];
+        const fragmento = linea.trim();
+        const validacion = parsearYValidarValor(
+          paquete,
+          coincidencia.colName,
+          coincidencia.valorRaw
+        );
+
+        const origenDocTexto = etiquetaArchivo
+          ? `${etiquetaArchivo}, Pág. ${paginaObj.pagina}`
+          : `Pág. ${paginaObj.pagina}`;
+
+        if ('error' in validacion) {
+          if (fila.estado !== 'conflicto') {
+            fila.estado = 'invalido';
+            fila.pagina = paginaObj.pagina;
+            fila.fragmentoFuente = fragmento;
+            fila.detalleError = validacion.error;
+            fila.origenTipo = coincidencia.origenTipo;
+          }
+          continue;
+        }
+
+        const nuevaFuente: FuenteVariablePdf = {
+          categoria: metaDocumento?.categoria,
+          id_documento: metaDocumento?.id_documento,
+          nombre_archivo: etiquetaArchivo ?? 'documento.pdf',
+          pagina: paginaObj.pagina,
+          fragmento,
+          valor: validacion.valor,
+          origenTipo: coincidencia.origenTipo,
+        };
+        fila.fuentes = [...(fila.fuentes ?? []), nuevaFuente];
+
+        const esCandidato = coincidencia.origenTipo === 'candidato_etiqueta';
+
+        if (fila.estado === 'faltante') {
+          fila.valor = validacion.valor;
+          fila.pagina = paginaObj.pagina;
+          fila.fragmentoFuente = fragmento;
+          fila.origenTipo = coincidencia.origenTipo;
+          if (esCandidato) {
+            fila.estado = 'candidato_revisar';
+            fila.detalleError =
+              'Candidato por etiqueta directa (sin asumir unidades ni ciclo); requiere revisión QF.';
+          } else {
+            fila.estado = 'extraido';
+          }
+        } else if (fila.estado === 'extraido' || fila.estado === 'candidato_revisar') {
+          if (!Object.is(fila.valor, validacion.valor)) {
+            const fuentePrevia = fila.fuentes[0];
+            const origenPrevio = fuentePrevia
+              ? etiquetaArchivo
+                ? `${fuentePrevia.nombre_archivo}, Pág. ${fuentePrevia.pagina}`
+                : `Pág. ${fuentePrevia.pagina}`
+              : `Pág. ${fila.pagina}`;
+            fila.estado = 'conflicto';
+            fila.detalleError = `Conflicto: ${JSON.stringify(fila.valor)} (${origenPrevio}) vs ${JSON.stringify(validacion.valor)} (${origenDocTexto})`;
+            fila.fragmentoFuente = `${fila.fragmentoFuente} | ${fragmento}`;
+          } else if (fila.estado === 'candidato_revisar' && !esCandidato) {
+            // Una clave exacta posterior confirma el mismo valor candidato
+            fila.estado = 'extraido';
+            fila.origenTipo = coincidencia.origenTipo;
+            fila.detalleError = null;
+          }
+        } else if (fila.estado === 'invalido') {
+          fila.estado = 'conflicto';
+          fila.detalleError = `${fila.detalleError ?? 'Valor inválido'} | También aparece en ${origenDocTexto}`;
+          fila.fragmentoFuente = `${fila.fragmentoFuente ?? ''} | ${fragmento}`;
+        }
+      }
+    }
+  }
+}
+
 /**
- * Parsea texto extraído de páginas de PDF usando únicamente claves exactas de input_columns
- * y los alias estables field_0..field_25. Detecta PDF sin texto (OCR), conflictos y tipos inválidos.
+ * Parsea texto extraído de páginas de PDF usando claves exactas de input_columns,
+ * alias estables field_0..field_25 y etiquetas directas Edad/ECOG/LDH (solo como candidatos).
  */
 export function parsearPaginasPdfNeutropenia(
   paquete: PaqueteModeloNeutropenia,
@@ -344,16 +582,7 @@ export function parsearPaginasPdfNeutropenia(
     .map((nombre, indice) => ({ nombre, indice }))
     .sort((a, b) => b.nombre.length - a.nombre.length);
 
-  const filas: FilaExtraccionVariablePdf[] = paquete.input_columns.map((nombre, orden) => ({
-    orden,
-    nombre,
-    alias: `field_${orden}`,
-    valor: null,
-    pagina: null,
-    fragmentoFuente: null,
-    estado: 'faltante',
-    detalleError: null,
-  }));
+  const filas = crearFilasIniciales(paquete);
 
   const indicePorNombre = new Map<string, number>();
   paquete.input_columns.forEach((nombre, idx) => indicePorNombre.set(nombre, idx));
@@ -369,6 +598,7 @@ export function parsearPaginasPdfNeutropenia(
       errorGeneral: MENSAJE_PDF_SIN_TEXTO_OCR,
       filas,
       encontradasCount: 0,
+      candidatosCount: 0,
       noNulasCount: 0,
       faltantesCount: filas.length,
       conflictosCount: 0,
@@ -379,53 +609,11 @@ export function parsearPaginasPdfNeutropenia(
     };
   }
 
-  for (const paginaObj of paginas) {
-    for (const linea of paginaObj.lineas) {
-      const coincidencia = detectarClaveYValorEnLinea(
-        linea,
-        columnasOrdenadasDesc,
-        paquete.input_columns
-      );
-      if (!coincidencia) continue;
-
-      const idxFila = indicePorNombre.get(coincidencia.colName);
-      if (idxFila === undefined) continue;
-
-      const fila = filas[idxFila];
-      const fragmento = linea.trim();
-      const validacion = parsearYValidarValor(paquete, coincidencia.colName, coincidencia.valorRaw);
-
-      if ('error' in validacion) {
-        if (fila.estado !== 'conflicto') {
-          fila.estado = 'invalido';
-          fila.pagina = paginaObj.pagina;
-          fila.fragmentoFuente = fragmento;
-          fila.detalleError = validacion.error;
-        }
-        continue;
-      }
-
-      if (fila.estado === 'faltante') {
-        fila.valor = validacion.valor;
-        fila.pagina = paginaObj.pagina;
-        fila.fragmentoFuente = fragmento;
-        fila.estado = 'extraido';
-      } else if (fila.estado === 'extraido') {
-        if (!Object.is(fila.valor, validacion.valor)) {
-          fila.estado = 'conflicto';
-          fila.detalleError = `Conflicto: ${JSON.stringify(fila.valor)} (Pág. ${fila.pagina}) vs ${JSON.stringify(validacion.valor)} (Pág. ${paginaObj.pagina})`;
-          fila.fragmentoFuente = `${fila.fragmentoFuente} | ${fragmento}`;
-        }
-      } else if (fila.estado === 'invalido') {
-        fila.estado = 'conflicto';
-        fila.detalleError = `${fila.detalleError ?? 'Valor inválido'} | También aparece en Pág. ${paginaObj.pagina}`;
-        fila.fragmentoFuente = `${fila.fragmentoFuente ?? ''} | ${fragmento}`;
-      }
-    }
-  }
+  aplicarPaginasSobreFilas(paquete, paginas, filas, indicePorNombre, columnasOrdenadasDesc);
 
   const registro: RegistroEntradaNeutropenia = {};
   let encontradasCount = 0;
+  let candidatosCount = 0;
   let noNulasCount = 0;
   let faltantesCount = 0;
   let conflictosCount = 0;
@@ -434,6 +622,12 @@ export function parsearPaginasPdfNeutropenia(
   for (const fila of filas) {
     if (fila.estado === 'extraido') {
       encontradasCount += 1;
+      registro[fila.nombre] = fila.valor;
+      if (fila.valor !== null) {
+        noNulasCount += 1;
+      }
+    } else if (fila.estado === 'candidato_revisar') {
+      candidatosCount += 1;
       registro[fila.nombre] = fila.valor;
       if (fila.valor !== null) {
         noNulasCount += 1;
@@ -459,6 +653,7 @@ export function parsearPaginasPdfNeutropenia(
   const refInput = paquete.test_vectors?.[0]?.input;
   const coincideVectorReferencia =
     puedeRevisarYUsar &&
+    candidatosCount === 0 &&
     Boolean(refInput) &&
     faltantesCount === 0 &&
     encontradasCount === paquete.input_columns.length &&
@@ -470,6 +665,7 @@ export function parsearPaginasPdfNeutropenia(
     errorGeneral: null,
     filas,
     encontradasCount,
+    candidatosCount,
     noNulasCount,
     faltantesCount,
     conflictosCount,
@@ -477,5 +673,116 @@ export function parsearPaginasPdfNeutropenia(
     registro,
     puedeRevisarYUsar,
     coincideVectorReferencia,
+  };
+}
+
+/**
+ * Combina múltiples PDF de un expediente (historia clínica, laboratorio, fórmula, politerapia),
+ * conservando fuente/archivo/página por variable, detectando conflictos entre archivos y
+ * distinguiendo error_lectura, requiere_OCR, datos_insuficientes y pendiente_revision.
+ */
+export function combinarPaginasDocumentosNeutropenia(
+  paquete: PaqueteModeloNeutropenia,
+  documentos: DocumentoPaginasPdfEntrada[]
+): ResultadoExtraccionMultiDoc {
+  const filas = crearFilasIniciales(paquete);
+  const indicePorNombre = new Map<string, number>();
+  paquete.input_columns.forEach((nombre, idx) => indicePorNombre.set(nombre, idx));
+  const columnasOrdenadasDesc = paquete.input_columns
+    .map((nombre, indice) => ({ nombre, indice }))
+    .sort((a, b) => b.nombre.length - a.nombre.length);
+
+  let documentosConTexto = 0;
+  const documentosSinTexto: string[] = [];
+  const documentosConError: Array<{ nombre_archivo: string; error: string }> = [];
+
+  for (const doc of documentos) {
+    if (doc.errorLectura) {
+      documentosConError.push({
+        nombre_archivo: doc.nombre_archivo,
+        error: doc.errorLectura,
+      });
+      continue;
+    }
+
+    const tieneTexto = doc.paginas.some((p) => p.lineas.some((l) => l.trim().length > 0));
+    if (!tieneTexto) {
+      documentosSinTexto.push(doc.nombre_archivo);
+      continue;
+    }
+
+    documentosConTexto += 1;
+    aplicarPaginasSobreFilas(paquete, doc.paginas, filas, indicePorNombre, columnasOrdenadasDesc, {
+      categoria: doc.categoria,
+      id_documento: doc.id_documento,
+      nombre_archivo: doc.nombre_archivo,
+    });
+  }
+
+  const registro: RegistroEntradaNeutropenia = {};
+  let encontradasCount = 0;
+  let candidatosCount = 0;
+  let noNulasCount = 0;
+  let faltantesCount = 0;
+  let conflictosCount = 0;
+  let invalidasCount = 0;
+
+  for (const fila of filas) {
+    if (fila.estado === 'extraido') {
+      encontradasCount += 1;
+      registro[fila.nombre] = fila.valor;
+      if (fila.valor !== null) noNulasCount += 1;
+    } else if (fila.estado === 'candidato_revisar') {
+      candidatosCount += 1;
+      registro[fila.nombre] = fila.valor;
+      if (fila.valor !== null) noNulasCount += 1;
+    } else if (fila.estado === 'faltante') {
+      faltantesCount += 1;
+      registro[fila.nombre] = null;
+    } else if (fila.estado === 'conflicto') {
+      conflictosCount += 1;
+      registro[fila.nombre] = null;
+    } else {
+      invalidasCount += 1;
+      registro[fila.nombre] = null;
+    }
+  }
+
+  const errorLectura = documentosConError.length > 0;
+  const requiereOCR =
+    !errorLectura && documentosSinTexto.length > 0;
+
+  let estadoSugerido: ResultadoExtraccionMultiDoc['estadoSugerido'];
+  let errorGeneral: string | null = null;
+
+  if (errorLectura) {
+    estadoSugerido = 'error_lectura';
+    errorGeneral = `Error de lectura en ${documentosConError.map((d) => d.nombre_archivo).join(', ')}`;
+  } else if (requiereOCR) {
+    estadoSugerido = 'requiere_OCR';
+    errorGeneral = MENSAJE_PDF_SIN_TEXTO_OCR;
+  } else if (documentos.length === 0 || faltantesCount > 0 || noNulasCount === 0) {
+    estadoSugerido = 'datos_insuficientes';
+  } else {
+    estadoSugerido = 'pendiente_revision';
+  }
+
+  return {
+    totalDocumentos: documentos.length,
+    documentosConTexto,
+    documentosSinTexto,
+    documentosConError,
+    requiereOCR,
+    errorLectura,
+    errorGeneral,
+    filas,
+    encontradasCount,
+    candidatosCount,
+    noNulasCount,
+    faltantesCount,
+    conflictosCount,
+    invalidasCount,
+    registro,
+    estadoSugerido,
   };
 }

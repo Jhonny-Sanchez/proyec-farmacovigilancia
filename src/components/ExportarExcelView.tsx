@@ -67,9 +67,11 @@ export default function ExportarExcelView({
     } else if (sheet === 'Historial_Estados') {
       headers = ['ID_Registro', 'Estado', 'Fecha', 'Hora', 'Usuario'];
       errors.forEach((e) => {
-        e.historial_estados.forEach((h) => {
-          rows.push([e.id_registro, h.estado, h.fecha, h.hora, h.usuario]);
-        });
+        e.historial_estados
+          .filter((h) => h.tipo_evento !== 'evaluacion_ia')
+          .forEach((h) => {
+            rows.push([e.id_registro, h.estado, h.fecha, h.hora, h.usuario]);
+          });
       });
       filename = 'BASE_ERRORES_FORMULAS_Historial_Estados.csv';
     } else if (sheet === 'Volumen_Formulas') {
@@ -250,17 +252,19 @@ export default function ExportarExcelView({
                 </thead>
                 <tbody className="divide-y divide-[#1F2937]/30 text-gray-300">
                   {errors.flatMap((e) =>
-                    e.historial_estados.map((h, hIdx) => (
-                      <tr key={`${e.id_registro}-${hIdx}`} className="hover:bg-[#131B2E] transition">
-                        <td className="p-2.5 border-r border-[#1F2937]/40 text-[#22D3EE] font-bold">
-                          {e.id_registro}
-                        </td>
-                        <td className="p-2.5 border-r border-[#1F2937]/40 text-amber-400">{h.estado}</td>
-                        <td className="p-2.5 border-r border-[#1F2937]/40">{h.fecha}</td>
-                        <td className="p-2.5 border-r border-[#1F2937]/40">{h.hora}</td>
-                        <td className="p-2.5 font-sans">{h.usuario}</td>
-                      </tr>
-                    ))
+                    e.historial_estados
+                      .filter((h) => h.tipo_evento !== 'evaluacion_ia')
+                      .map((h, hIdx) => (
+                        <tr key={`${e.id_registro}-${hIdx}`} className="hover:bg-[#131B2E] transition">
+                          <td className="p-2.5 border-r border-[#1F2937]/40 text-[#22D3EE] font-bold">
+                            {e.id_registro}
+                          </td>
+                          <td className="p-2.5 border-r border-[#1F2937]/40 text-amber-400">{h.estado}</td>
+                          <td className="p-2.5 border-r border-[#1F2937]/40">{h.fecha}</td>
+                          <td className="p-2.5 border-r border-[#1F2937]/40">{h.hora}</td>
+                          <td className="p-2.5 font-sans">{h.usuario}</td>
+                        </tr>
+                      ))
                   )}
                 </tbody>
               </table>

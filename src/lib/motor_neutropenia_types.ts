@@ -39,6 +39,7 @@ export interface PaqueteModeloNeutropenia {
   input_dimension: number;
   preprocessor: PreprocesadorNeutropenia;
   layers: CapaRedNeutropenia[];
+  source_sha256?: Record<string, string>;
   versions?: Record<string, string>;
   validation: {
     passed: boolean;

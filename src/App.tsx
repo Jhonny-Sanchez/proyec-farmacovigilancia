@@ -41,9 +41,10 @@ import {
   seedProtocolos,
   limpiarPdfsVencidos,
   onSyncError,
+  appendEventoIA,
 } from './dataService';
 import { fechaLocalISO } from './utils';
-import React, { useState, useEffect, lazy, Suspense } from 'react';
+import React, { useState, useEffect, useRef, lazy, Suspense } from 'react';
 import {
   Usuario,
   RegistroError,
@@ -55,10 +56,32 @@ import {
   ProgramacionCita,
   ProtocoloOncologico,
   DocumentoAdjunto,
+  ExpedienteIAContexto,
+  RegistrosFiltrosState,
+  StateHistoryItem,
   MEDICOS_CATALOG,
   TIPOS_DE_ERROR_CATALOG,
 } from './types';
 import { INITIAL_USERS } from './initialData';
+import {
+  DEMO_IA_RECORD_ID,
+  calcularFingerprintDocumentosIA,
+  construirEventoIA,
+  construirExpedienteDemoFicticio,
+  crearEventoInvalidacionIA,
+  esEvaluacionIAInvalidadaPorDocumentos,
+  obtenerAlertasIA,
+  obtenerDocumentosRelevantesIA,
+  obtenerEstadoIA,
+  obtenerUltimoEventoIA,
+  puedeRolEvaluarYGuardarIA,
+} from './lib/iaEvaluacionUtils';
+import {
+  analizarDocumentosExpediente,
+  obtenerPaqueteVerificadoLocal,
+  type ArchivoLocalDocIA,
+  type ResultadoAnalisisExpedienteIA,
+} from './lib/expedienteIaService';
 
 // Categorías documentales de un expediente (las ocho carpetas de PDF).
 const CATEGORIAS_DOC = [
@@ -274,6 +297,28 @@ export default function App() {
   // cuenta: así ese permiso se apoya en la identidad de quien lo ejerce.
   const [claveSesion, setClaveSesion] = useState<string | null>(null);
 
+  // Estado IA autenticado, EXCLUSIVAMENTE en memoria de sesión (nunca en localStorage ni en modoPublico)
+  const [selectedAiRecordId, setSelectedAiRecordId] = useState<string | null>(null);
+  const [aiReturnFromDetail, setAiReturnFromDetail] = useState<boolean>(false);
+  const [registrosFiltros, setRegistrosFiltros] = useState<RegistrosFiltrosState | null>(null);
+  const [analyzingAiIds, setAnalyzingAiIds] = useState<Record<string, boolean>>({});
+  const [extraccionesEnMemoria, setExtraccionesEnMemoria] = useState<
+    Record<string, ResultadoAnalisisExpedienteIA>
+  >({});
+  const [demoAiRecord, setDemoAiRecord] = useState<RegistroError | null>(null);
+  const demoArchivoLocalRef = useRef<ArchivoLocalDocIA | null>(null);
+  const pendingUpdatePromiseRef = useRef<Record<string, Promise<unknown>>>({});
+
+  const limpiarEstadoIASesion = () => {
+    setSelectedAiRecordId(null);
+    setAiReturnFromDetail(false);
+    setRegistrosFiltros(null);
+    setAnalyzingAiIds({});
+    setExtraccionesEnMemoria({});
+    setDemoAiRecord(null);
+    demoArchivoLocalRef.current = null;
+  };
+
   // Cuando una escritura en Supabase falla, dataService lo notifica aquí
   // para mostrarle al usuario un aviso en pantalla (antes moría en consola).
   useEffect(() => {
@@ -345,6 +390,7 @@ export default function App() {
   // autenticada. La vista pública del experimento académico nunca consulta
   // pacientes ni tablas de Supabase.
   useEffect(() => {
+    limpiarEstadoIASesion();
     if (!currentUser) {
       setSincronizando(false);
       return;
@@ -573,6 +619,7 @@ export default function App() {
     }
 
     // Success login
+    limpiarEstadoIASesion();
     setClaveSesion(loginPass);
     setShowPublicAiLab(false);
     setCurrentUser(matched);
@@ -603,11 +650,316 @@ export default function App() {
     if (currentUser) {
       addAuditLog('Sesión Cerrada', `El usuario ${currentUser.nombre_usuario} cerró sesión voluntariamente.`);
     }
+    limpiarEstadoIASesion();
     setClaveSesion(null);
     setShowPublicAiLab(false);
     setCurrentUser(null);
     setActivePage('dashboard');
     setSelectedError(null);
+  };
+
+  // ==================== CONEXIÓN BANDEJA -> EXPEDIENTE -> LABORATORIO IA ====================
+
+  const aplicarHistorialLocalRegistro = (idRegistro: string, historial: StateHistoryItem[]) => {
+    if (idRegistro === DEMO_IA_RECORD_ID) {
+      setDemoAiRecord((prev) => (prev ? { ...prev, historial_estados: historial } : prev));
+      return;
+    }
+    setErrors((prev) =>
+      prev.map((err) =>
+        err.id_registro === idRegistro ? { ...err, historial_estados: historial } : err
+      )
+    );
+    setSelectedError((prev) =>
+      prev && prev.id_registro === idRegistro
+        ? { ...prev, historial_estados: historial }
+        : prev
+    );
+  };
+
+  const construirExpedienteIAContexto = (registro: RegistroError): ExpedienteIAContexto => {
+    const ultimo = obtenerUltimoEventoIA(registro);
+    const docs = obtenerDocumentosRelevantesIA(registro).map(({ categoria, doc }) => ({
+      categoria,
+      id_documento: doc.id_documento,
+      nombre_archivo: doc.nombre_archivo,
+      fecha_carga: doc.fecha_carga,
+      tamano: doc.tamano,
+      tiene_archivo_en_nube: Boolean(doc.url && !doc.url.startsWith('blob:')),
+    }));
+
+    return {
+      id_registro: registro.id_registro,
+      estado_actual: registro.estado_actual,
+      estado_ia: obtenerEstadoIA(registro),
+      documentos_fingerprint: calcularFingerprintDocumentosIA(registro),
+      ultimo_evento_ia: ultimo?.evaluacion_ia ?? null,
+      invalidado_por_documentos: esEvaluacionIAInvalidadaPorDocumentos(registro),
+      documentos_relevantes: docs,
+      es_demo_ficticio: registro.id_registro === DEMO_IA_RECORD_ID,
+    };
+  };
+
+  const guardarEventoEnRegistro = async (
+    registro: RegistroError,
+    evento: StateHistoryItem
+  ): Promise<{ ok: boolean; mensaje?: string; eventoGuardado?: StateHistoryItem }> => {
+    if (registro.id_registro === DEMO_IA_RECORD_ID) {
+      const siguienteHistorial = [...(registro.historial_estados || []), evento];
+      setDemoAiRecord((prev) =>
+        prev
+          ? { ...prev, historial_estados: siguienteHistorial }
+          : { ...registro, historial_estados: siguienteHistorial }
+      );
+      return { ok: true, eventoGuardado: evento };
+    }
+
+    if (pendingUpdatePromiseRef.current[registro.id_registro]) {
+      await pendingUpdatePromiseRef.current[registro.id_registro].catch(() => undefined);
+    }
+
+    const resp = await appendEventoIA(registro.id_registro, evento);
+    if (resp.ok && resp.historialActualizado) {
+      aplicarHistorialLocalRegistro(registro.id_registro, resp.historialActualizado);
+      return { ok: true, eventoGuardado: resp.eventoGuardado ?? evento };
+    }
+    return {
+      ok: false,
+      mensaje: resp.mensaje || 'No se pudo guardar el evento IA en historial_estados.',
+    };
+  };
+
+  // Extracción local en segundo plano (sin bloquear ni revertir cargas de documentos)
+  const ejecutarAnalisisSegundoPlano = async (
+    registro: RegistroError,
+    archivosLocales: ArchivoLocalDocIA[] = [],
+    origen: 'registro_nuevo' | 'adjunto_documento' | 'analisis_manual' = 'adjunto_documento'
+  ) => {
+    if (!currentUser) return;
+    const idReg = registro.id_registro;
+    const docsRelevantes = obtenerDocumentosRelevantesIA(registro);
+
+    // Si se modificaron/eliminaron soportes relevantes y ya no quedan PDF relevantes:
+    if (docsRelevantes.length === 0) {
+      setExtraccionesEnMemoria((prev) => {
+        const copia = { ...prev };
+        delete copia[idReg];
+        return copia;
+      });
+      if (origen === 'adjunto_documento' && obtenerUltimoEventoIA(registro)) {
+        const eventoInvalidacion = crearEventoInvalidacionIA(
+          registro,
+          currentUser.nombre_usuario,
+          'Se actualizaron o retiraron documentos relevantes del expediente; evaluación IA previa invalidada.',
+          'invalidacion_documental'
+        );
+        await guardarEventoEnRegistro(registro, eventoInvalidacion);
+      }
+      return;
+    }
+
+    setAnalyzingAiIds((prev) => ({ ...prev, [idReg]: true }));
+    try {
+      const archivosParaAnalisis =
+        idReg === DEMO_IA_RECORD_ID && archivosLocales.length === 0 && demoArchivoLocalRef.current
+          ? [demoArchivoLocalRef.current]
+          : archivosLocales;
+
+      const resultado = await analizarDocumentosExpediente({
+        registro,
+        archivosLocales: archivosParaAnalisis,
+      });
+
+      setExtraccionesEnMemoria((prev) => ({ ...prev, [idReg]: resultado }));
+
+      const evento = construirEventoIA(registro, currentUser.nombre_usuario, {
+        estado_ia: resultado.extraccion.estadoSugerido,
+        origen,
+        documentos_fingerprint: resultado.documentos_fingerprint,
+        modelo_formato: resultado.modelo_formato,
+        modelo_hash: resultado.modelo_hash,
+        umbral_referencia: resultado.umbral_referencia,
+        puntaje: null,
+        alerta_qf: false,
+        variables_resumen: {
+          extraidas: resultado.extraccion.noNulasCount,
+          faltantes: resultado.extraccion.faltantesCount,
+          conflictos: resultado.extraccion.conflictosCount,
+          invalidas: resultado.extraccion.invalidasCount,
+          candidatos_revisar: resultado.extraccion.candidatosCount,
+        },
+        procedencia_resumen: resultado.procedenciaResumen,
+        resumen_motivo: resultado.resumenMotivo,
+        invalidado_por_cambio_documental: origen === 'adjunto_documento',
+      });
+
+      const guardado = await guardarEventoEnRegistro(registro, evento);
+      if (!guardado.ok && idReg !== DEMO_IA_RECORD_ID) {
+        setSyncError(
+          `Extracción local completada para ${idReg}, pero no se pudo registrar en el servidor: ${guardado.mensaje}`
+        );
+      }
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Fallo inesperado durante lectura local de PDF.';
+      const eventoError = construirEventoIA(registro, currentUser.nombre_usuario, {
+        estado_ia: 'error_lectura',
+        origen,
+        documentos_fingerprint: calcularFingerprintDocumentosIA(registro),
+        puntaje: null,
+        alerta_qf: false,
+        resumen_motivo: msg,
+        invalidado_por_cambio_documental: origen === 'adjunto_documento',
+      });
+      await guardarEventoEnRegistro(registro, eventoError);
+    } finally {
+      setAnalyzingAiIds((prev) => {
+        const copia = { ...prev };
+        delete copia[idReg];
+        return copia;
+      });
+    }
+  };
+
+  const handleAnalizarDocumentosExpediente = async (registro: RegistroError) => {
+    await ejecutarAnalisisSegundoPlano(registro, [], 'analisis_manual');
+  };
+
+  const handleGuardarEventoIA = async (
+    idRegistro: string,
+    evento: StateHistoryItem
+  ): Promise<{ ok: boolean; mensaje?: string; eventoGuardado?: StateHistoryItem }> => {
+    if (!currentUser || !puedeRolEvaluarYGuardarIA(currentUser.rol)) {
+      return {
+        ok: false,
+        mensaje: 'Solo Químico Farmacéutico o Administrador pueden confirmar y guardar evaluaciones IA.',
+      };
+    }
+
+    const registroObjetivo =
+      idRegistro === DEMO_IA_RECORD_ID
+        ? demoAiRecord
+        : errors.find((e) => e.id_registro === idRegistro) || null;
+    if (!registroObjetivo) {
+      return { ok: false, mensaje: `El expediente ${idRegistro} no está disponible en memoria.` };
+    }
+
+    const res = await guardarEventoEnRegistro(registroObjetivo, evento);
+    if (res.ok && idRegistro !== DEMO_IA_RECORD_ID && evento.evaluacion_ia) {
+      addAuditLog(
+        'Evaluación IA Experimental',
+        `Registró evaluación IA (${evento.evaluacion_ia.estado_ia}) en el expediente ${idRegistro} sin modificar su estado clínico del trámite.`
+      );
+    }
+    return res;
+  };
+
+  const handleAbrirLaboratorioIA = (registro: RegistroError, desdeDetalle: boolean) => {
+    if (!currentUser) return;
+    setSelectedAiRecordId(registro.id_registro);
+    setAiReturnFromDetail(desdeDetalle);
+    setActivePage('laboratorio_ia');
+
+    // Si aún no tenemos la extracción en memoria, cargar los PDF del expediente en solo lectura
+    // sin sobrescribir una evaluación IA ya guardada por el QF.
+    if (!extraccionesEnMemoria[registro.id_registro]) {
+      const docs = obtenerDocumentosRelevantesIA(registro);
+      if (docs.length > 0) {
+        const idReg = registro.id_registro;
+        setAnalyzingAiIds((prev) => ({ ...prev, [idReg]: true }));
+        const archivosLocales =
+          idReg === DEMO_IA_RECORD_ID && demoArchivoLocalRef.current
+            ? [demoArchivoLocalRef.current]
+            : [];
+        void analizarDocumentosExpediente({ registro, archivosLocales })
+          .then((res) => {
+            setExtraccionesEnMemoria((prev) => ({ ...prev, [idReg]: res }));
+          })
+          .catch(() => undefined)
+          .finally(() => {
+            setAnalyzingAiIds((prev) => {
+              const copia = { ...prev };
+              delete copia[idReg];
+              return copia;
+            });
+          });
+      }
+    }
+  };
+
+  const handleVolverDesdeLaboratorioIA = () => {
+    const idActual = selectedAiRecordId;
+    const regresarDetalle = aiReturnFromDetail;
+    setSelectedAiRecordId(null);
+    setAiReturnFromDetail(false);
+
+    if (regresarDetalle && idActual && idActual !== DEMO_IA_RECORD_ID) {
+      const regActualizado = errors.find((e) => e.id_registro === idActual) || null;
+      setSelectedError(regActualizado);
+    } else if (!regresarDetalle) {
+      setSelectedError(null);
+    }
+    setActivePage('registros');
+  };
+
+  const handleProbarDemoBandejaIA = async () => {
+    if (!currentUser) return;
+    try {
+      const paquete = await obtenerPaqueteVerificadoLocal();
+      const { registro, archivoPdfSintetico, bytesPdf } = construirExpedienteDemoFicticio(
+        paquete,
+        currentUser.nombre_usuario
+      );
+      const localDoc: ArchivoLocalDocIA = {
+        categoria: 'resultados_laboratorio',
+        idDocumento: registro.resultados_laboratorio[0].id_documento,
+        file: archivoPdfSintetico,
+        bytes: bytesPdf,
+      };
+      demoArchivoLocalRef.current = localDoc;
+      setDemoAiRecord(registro);
+
+      const analisis = await analizarDocumentosExpediente({
+        registro,
+        paquete,
+        archivosLocales: [localDoc],
+      });
+      setExtraccionesEnMemoria((prev) => ({ ...prev, [DEMO_IA_RECORD_ID]: analisis }));
+
+      const eventoInicial = construirEventoIA(registro, currentUser.nombre_usuario, {
+        estado_ia: analisis.extraccion.estadoSugerido,
+        origen: 'demo_ficticio',
+        documentos_fingerprint: analisis.documentos_fingerprint,
+        modelo_formato: analisis.modelo_formato,
+        modelo_hash: analisis.modelo_hash,
+        umbral_referencia: analisis.umbral_referencia,
+        puntaje: null,
+        alerta_qf: false,
+        variables_resumen: {
+          extraidas: analisis.extraccion.noNulasCount,
+          faltantes: analisis.extraccion.faltantesCount,
+          conflictos: analisis.extraccion.conflictosCount,
+          invalidas: analisis.extraccion.invalidasCount,
+          candidatos_revisar: analisis.extraccion.candidatosCount,
+        },
+        procedencia_resumen: analisis.procedenciaResumen,
+        resumen_motivo: analisis.resumenMotivo,
+      });
+
+      setDemoAiRecord({
+        ...registro,
+        historial_estados: [...registro.historial_estados, eventoInicial],
+      });
+      setSelectedAiRecordId(DEMO_IA_RECORD_ID);
+      setAiReturnFromDetail(false);
+      setActivePage('laboratorio_ia');
+    } catch (err) {
+      setSyncError(
+        err instanceof Error
+          ? `No se pudo iniciar la demo Bandeja -> IA: ${err.message}`
+          : 'No se pudo iniciar la demo Bandeja -> IA.'
+      );
+    }
   };
 
   // Alta de un expediente que la BASE DE DATOS YA CONFIRMÓ.
@@ -651,11 +1003,12 @@ export default function App() {
 
   setErrors((prev) => prev.map((err) => (err.id_registro === id ? updatedRecord : err)));
 
-  updateError(id, {
+  const promesaUpdate = updateError(id, {
     estado_actual: newStatus,
     historial_estados: updatedHistory,
     ...(updatedFields || {}),
   });
+  pendingUpdatePromiseRef.current[id] = promesaUpdate;
 
   if (statusChanged) {
     addAuditLog('Trazabilidad Estado', `Avanzó el estado del registro ${id} hacia la fase: ${newStatus}.`);
@@ -1027,6 +1380,12 @@ export default function App() {
   };
 
   const pendingInboxAlerts = getPendingAlerts();
+  const registrosParaAlertasIA = demoAiRecord ? [demoAiRecord, ...errors] : errors;
+  const aiAlerts =
+    currentUser && puedeRolEvaluarYGuardarIA(currentUser.rol)
+      ? obtenerAlertasIA(registrosParaAlertasIA)
+      : [];
+  const totalBellAlerts = pendingInboxAlerts.length + aiAlerts.length;
 
   // Route layout renderer
   const renderPage = () => {
@@ -1075,6 +1434,9 @@ export default function App() {
             onUpdateErrorStatus={handleUpdateErrorStatus}
             onNavigate={setActivePage}
             medicos={medicos}
+            onTriggerAiExtraction={(registro, archivosLocales, origen) => {
+              void ejecutarAnalisisSegundoPlano(registro, archivosLocales, origen);
+            }}
           />
         );
       case 'registros':
@@ -1088,6 +1450,34 @@ export default function App() {
             onDeleteError={handleDeleteError}
             onNavigate={setActivePage}
             tiposError={tiposError}
+            filtrosBandeja={registrosFiltros}
+            onFiltrosBandejaChange={setRegistrosFiltros}
+            analyzingAiIds={analyzingAiIds}
+            demoAiRecord={demoAiRecord}
+            onCerrarDemoAi={() => {
+              setDemoAiRecord(null);
+              demoArchivoLocalRef.current = null;
+              setExtraccionesEnMemoria((prev) => {
+                const copia = { ...prev };
+                delete copia[DEMO_IA_RECORD_ID];
+                return copia;
+              });
+              if (selectedAiRecordId === DEMO_IA_RECORD_ID) {
+                setSelectedAiRecordId(null);
+              }
+            }}
+            onEvaluarEnLaboratorioIA={(registro, desdeDetalle) =>
+              handleAbrirLaboratorioIA(registro, desdeDetalle)
+            }
+            onAnalizarDocumentosIA={(registro) => {
+              void handleAnalizarDocumentosExpediente(registro);
+            }}
+            onTriggerAiExtraction={(registro, archivosLocales, origen) => {
+              void ejecutarAnalisisSegundoPlano(registro, archivosLocales, origen);
+            }}
+            onProbarDemoBandejaIA={() => {
+              void handleProbarDemoBandejaIA();
+            }}
           />
         );
       case 'reportes':
@@ -1160,8 +1550,42 @@ export default function App() {
             protocolos={protocolos}
           />
         );
-      case 'laboratorio_ia':
-        return <LaboratorioIAView />;
+      case 'laboratorio_ia': {
+        const registroActivoIA =
+          selectedAiRecordId === DEMO_IA_RECORD_ID
+            ? demoAiRecord
+            : selectedAiRecordId
+              ? errors.find((e) => e.id_registro === selectedAiRecordId) || null
+              : null;
+        const contextoExpediente = registroActivoIA
+          ? construirExpedienteIAContexto(registroActivoIA)
+          : null;
+        const extraccionActual = registroActivoIA
+          ? extraccionesEnMemoria[registroActivoIA.id_registro]?.extraccion ?? null
+          : null;
+
+        return (
+          <LaboratorioIAView
+            expedienteContexto={contextoExpediente}
+            extraccionExpediente={extraccionActual}
+            analizandoDocumentos={
+              registroActivoIA ? Boolean(analyzingAiIds[registroActivoIA.id_registro]) : false
+            }
+            currentUserRole={currentUser!.rol}
+            onAnalizarDocumentosExpediente={
+              registroActivoIA
+                ? () => handleAnalizarDocumentosExpediente(registroActivoIA)
+                : undefined
+            }
+            onGuardarEventoIA={handleGuardarEventoIA}
+            onVolverExpediente={handleVolverDesdeLaboratorioIA}
+            onSalirDemoFicticio={() => {
+              setSelectedAiRecordId(null);
+              setAiReturnFromDetail(false);
+            }}
+          />
+        );
+      }
       default:
         return <div className="text-[#F3F4F6] text-xs">Página en construcción</div>;
     }
@@ -1456,6 +1880,8 @@ export default function App() {
               onClick={() => {
                 setActivePage('laboratorio_ia');
                 setSelectedError(null);
+                setSelectedAiRecordId(null);
+                setAiReturnFromDetail(false);
               }}
               className={`w-full flex items-center gap-3 px-5 py-2.5 text-xs font-semibold transition text-left ${
                 activePage === 'laboratorio_ia'
@@ -1618,14 +2044,14 @@ export default function App() {
                 title="Bandeja de Alertas Clínicas del Rol"
               >
                 <Bell className="w-4 h-4" />
-                {pendingInboxAlerts.length > 0 && (
+                {totalBellAlerts > 0 && (
                   <span className="absolute top-0 right-0 w-2 h-2 rounded-full bg-red-500 animate-pulse" />
                 )}
               </button>
 
               {/* Notification dropdown floating */}
               {showNotificationPanel && (
-                <div className="absolute right-0 mt-2.5 w-72 rounded-xl bg-[#131B2E] border border-[#1F2937] shadow-2xl overflow-hidden p-4 space-y-3 font-sans">
+                <div className="absolute right-0 mt-2.5 w-80 rounded-xl bg-[#131B2E] border border-[#1F2937] shadow-2xl overflow-hidden p-4 space-y-3 font-sans z-50">
                   <div className="flex items-center justify-between border-b border-[#1F2937] pb-2 text-xs">
                     <span className="font-bold text-[#F3F4F6]">Alertas del Rol ({currentUser.rol})</span>
                     <button onClick={() => setShowNotificationPanel(false)}>
@@ -1633,30 +2059,81 @@ export default function App() {
                     </button>
                   </div>
 
-                  <div className="space-y-2 max-h-56 overflow-y-auto text-[11px]">
-                    {pendingInboxAlerts.length === 0 ? (
+                  <div className="space-y-3 max-h-80 overflow-y-auto text-[11px]">
+                    {pendingInboxAlerts.length === 0 && aiAlerts.length === 0 ? (
                       <p className="text-gray-500 text-center py-4">Sin pendientes clínicos urgentes.</p>
                     ) : (
-                      pendingInboxAlerts.map((e) => (
-                        <div
-                          key={e.id_registro}
-                          onClick={() => {
-                            setSelectedError(e);
-                            setActivePage('registros');
-                            setShowNotificationPanel(false);
-                          }}
-                          className="p-2 rounded bg-[#0B1120] border border-[#1F2937] hover:border-[#3B82F6] transition cursor-pointer text-left space-y-1"
-                        >
-                          <div className="flex items-center justify-between">
-                            <span className="font-bold text-[#22D3EE] font-mono">{e.id_registro}</span>
-                            <span className="text-[9px] text-gray-500">{e.fecha_registro}</span>
+                      <>
+                        {aiAlerts.length > 0 && (
+                          <div className="space-y-1.5" aria-label="Alertas IA Experimental QF">
+                            <span className="block text-[10px] font-bold uppercase tracking-wider text-red-300">
+                              Señal IA Experimental ({aiAlerts.length})
+                            </span>
+                            {aiAlerts.map((alerta) => (
+                              <button
+                                key={alerta.claveIdempotente}
+                                type="button"
+                                onClick={() => {
+                                  const objetivo = alerta.esDemoFicticio
+                                    ? demoAiRecord
+                                    : errors.find((err) => err.id_registro === alerta.id_registro) || null;
+                                  if (objetivo) {
+                                    handleAbrirLaboratorioIA(objetivo, false);
+                                  }
+                                  setShowNotificationPanel(false);
+                                }}
+                                className="w-full p-2.5 rounded bg-red-950/35 border border-red-500/40 hover:border-red-400 transition cursor-pointer text-left space-y-1"
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-bold text-red-200 font-mono">
+                                    {alerta.id_registro}
+                                  </span>
+                                  <span className="text-[9px] text-amber-300 font-mono">
+                                    {alerta.esDemoFicticio ? 'DEMO' : `${alerta.fecha_evento}`}
+                                  </span>
+                                </div>
+                                <p className="text-red-200 font-semibold leading-snug">
+                                  {alerta.mensaje}
+                                </p>
+                                <p className="text-[10px] text-gray-400 font-mono">
+                                  Puntaje experimental: {alerta.puntaje.toFixed(4)} (ref.{' '}
+                                  {alerta.umbral_referencia})
+                                </p>
+                              </button>
+                            ))}
                           </div>
-                          <p className="text-gray-300 font-semibold truncate">
-                            {e.nombre_paciente} {e.apellidos_paciente}
-                          </p>
-                          <p className="text-red-400 font-sans italic truncate">{e.tipo_error}</p>
-                        </div>
-                      ))
+                        )}
+
+                        {pendingInboxAlerts.length > 0 && (
+                          <div className="space-y-1.5">
+                            {aiAlerts.length > 0 && (
+                              <span className="block text-[10px] font-bold uppercase tracking-wider text-[#22D3EE]">
+                                Bandeja del trámite ({pendingInboxAlerts.length})
+                              </span>
+                            )}
+                            {pendingInboxAlerts.map((e) => (
+                              <div
+                                key={e.id_registro}
+                                onClick={() => {
+                                  setSelectedError(e);
+                                  setActivePage('registros');
+                                  setShowNotificationPanel(false);
+                                }}
+                                className="p-2 rounded bg-[#0B1120] border border-[#1F2937] hover:border-[#3B82F6] transition cursor-pointer text-left space-y-1"
+                              >
+                                <div className="flex items-center justify-between">
+                                  <span className="font-bold text-[#22D3EE] font-mono">{e.id_registro}</span>
+                                  <span className="text-[9px] text-gray-500">{e.fecha_registro}</span>
+                                </div>
+                                <p className="text-gray-300 font-semibold truncate">
+                                  {e.nombre_paciente} {e.apellidos_paciente}
+                                </p>
+                                <p className="text-red-400 font-sans italic truncate">{e.tipo_error}</p>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </>
                     )}
                   </div>
                 </div>
@@ -1807,6 +2284,8 @@ export default function App() {
             onClick={() => {
               setActivePage('laboratorio_ia');
               setSelectedError(null);
+              setSelectedAiRecordId(null);
+              setAiReturnFromDetail(false);
             }}
             className={`px-3 py-1 rounded transition whitespace-nowrap ${
               activePage === 'laboratorio_ia' ? 'bg-[#3B82F6] text-white' : 'text-[#9CA3AF]'

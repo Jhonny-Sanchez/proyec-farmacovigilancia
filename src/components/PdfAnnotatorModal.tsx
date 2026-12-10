@@ -18,8 +18,8 @@ interface PdfAnnotatorModalProps {
   tipo: string; // categoría del documento (ej. formula_medica)
   usuario: string;
   onClose: () => void;
-  // Devuelve los campos actualizados del documento (nueva url, nombre y notas)
-  onSaved: (camposDoc: Partial<DocumentoAdjunto>) => void;
+  // Devuelve los campos actualizados del documento (nueva url, nombre y notas) y el archivo generado
+  onSaved: (camposDoc: Partial<DocumentoAdjunto>, archivoAnotado?: File) => void;
 }
 
 type Herramienta = 'lapiz' | 'texto';
@@ -219,12 +219,15 @@ export default function PdfAnnotatorModal({
       const ruta = await subirPDF(archivo, idRegistro, tipo);
       if (!ruta) throw new Error('No se pudo subir el PDF anotado.');
 
-      onSaved({
-        url: ruta,
-        nombre_archivo: nombreNuevo,
-        tamano: `${(bytes.length / 1048576).toFixed(2)} MB`,
-        notas: `${doc.notas ? doc.notas + ' | ' : ''}PDF anotado por ${usuario} el ${new Date().toLocaleDateString()}: revise las notas escritas sobre el documento.`,
-      });
+      onSaved(
+        {
+          url: ruta,
+          nombre_archivo: nombreNuevo,
+          tamano: `${(bytes.length / 1048576).toFixed(2)} MB`,
+          notas: `${doc.notas ? doc.notas + ' | ' : ''}PDF anotado por ${usuario} el ${new Date().toLocaleDateString()}: revise las notas escritas sobre el documento.`,
+        },
+        archivo
+      );
     } catch (err) {
       console.error('Error al guardar PDF anotado:', err);
       setError('Ocurrió un error al guardar el PDF anotado. Intente nuevamente.');

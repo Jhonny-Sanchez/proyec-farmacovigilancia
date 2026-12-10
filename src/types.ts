@@ -35,11 +35,110 @@ export type ErrorStatus =
   | 'CORREGIDA_PENDIENTE_VERIFICACION'
   | 'ENTREGADO_PROGRAMACION';
 
+export type CategoriaDocIA =
+  | 'historia_clinica'
+  | 'resultados_laboratorio'
+  | 'formula_medica'
+  | 'politerapia_monoterapia';
+
+export type EstadoEvaluacionIA =
+  | 'sin_evaluar'
+  | 'pendiente_revision'
+  | 'datos_insuficientes'
+  | 'error_lectura'
+  | 'requiere_OCR'
+  | 'fuera_de_alcance'
+  | 'evaluado_senal_positiva'
+  | 'evaluado_sin_senal';
+
+export interface AlcanceEvaluacionIA {
+  es_dlbcl: boolean | null;
+  esquema_r_chop: boolean | null;
+  prediccion_ciclo_4: boolean | null;
+  predictores_previos_ciclo1: boolean | null;
+  motivo_fuera_alcance?: string;
+}
+
+export interface ProcedenciaVariableIA {
+  campo: string;
+  categoria: CategoriaDocIA | 'manual' | 'revision_previa';
+  nombre_archivo: string;
+  pagina: number | null;
+  metodo: 'clave_exacta' | 'alias_field' | 'candidato_etiqueta' | 'edicion_qf' | 'revision_previa';
+}
+
+export interface EvaluacionIAMetadata {
+  version: 1;
+  estado_ia: Exclude<EstadoEvaluacionIA, 'sin_evaluar'>;
+  origen:
+    | 'registro_nuevo'
+    | 'adjunto_documento'
+    | 'analisis_manual'
+    | 'evaluacion_qf'
+    | 'invalidacion_documental'
+    | 'demo_ficticio';
+  documentos_fingerprint: string;
+  modelo_formato?: string;
+  modelo_hash?: string;
+  umbral_referencia?: number;
+  puntaje?: number | null;
+  resultado_texto?: string;
+  alerta_qf?: boolean;
+  alcance?: AlcanceEvaluacionIA;
+  confirmacion_qf?: {
+    confirmado: boolean;
+    usuario: string;
+    fecha: string;
+    hora: string;
+  };
+  variables_resumen?: {
+    extraidas: number;
+    faltantes: number;
+    conflictos: number;
+    invalidas: number;
+    candidatos_revisar: number;
+  };
+  variables_revisadas?: Record<string, string | number | null>;
+  procedencia_resumen?: ProcedenciaVariableIA[];
+  resumen_motivo?: string;
+  invalidado_por_cambio_documental?: boolean;
+  fecha_evento: string;
+  hora_evento: string;
+  usuario_evento: string;
+}
+
 export interface StateHistoryItem {
   estado: ErrorStatus;
   fecha: string;
   hora: string;
   usuario: string;
+  tipo_evento?: 'transicion' | 'evaluacion_ia';
+  evaluacion_ia?: EvaluacionIAMetadata;
+}
+
+export interface ExpedienteIAContexto {
+  id_registro: string;
+  estado_actual: ErrorStatus;
+  estado_ia: EstadoEvaluacionIA;
+  documentos_fingerprint: string;
+  ultimo_evento_ia: EvaluacionIAMetadata | null;
+  invalidado_por_documentos: boolean;
+  documentos_relevantes: Array<{
+    categoria: CategoriaDocIA;
+    id_documento: string;
+    nombre_archivo: string;
+    fecha_carga: string;
+    tamano: string;
+    tiene_archivo_en_nube: boolean;
+  }>;
+  es_demo_ficticio: boolean;
+}
+
+export interface RegistrosFiltrosState {
+  inboxMode: 'bandeja' | 'todos';
+  searchTerm: string;
+  filterEps: string;
+  filterStatus: string;
 }
 
 export interface DocumentoAdjunto {

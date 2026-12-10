@@ -19,6 +19,8 @@ import {
   actualizarRegistroVerificado,
   existeRegistro,
 } from '../dataService';
+import type { ArchivoLocalDocIA } from '../lib/expedienteIaService';
+import { fechaLocalISO } from '../utils';
 import { 
   ClipboardList, 
   CheckCircle, 
@@ -43,6 +45,11 @@ interface NuevoRegistroViewProps {
   ) => void;
   onNavigate: (page: string) => void;
   medicos?: string[];
+  onTriggerAiExtraction?: (
+    registro: RegistroError,
+    archivosLocales: ArchivoLocalDocIA[],
+    origen: 'registro_nuevo'
+  ) => void;
 }
 
 export default function NuevoRegistroView({
@@ -52,6 +59,7 @@ export default function NuevoRegistroView({
   onUpdateErrorStatus,
   onNavigate,
   medicos = MEDICOS_CATALOG,
+  onTriggerAiExtraction,
 }: NuevoRegistroViewProps) {
   // Código de seguimiento. Lo que se ve aquí es una PREVISIÓN: el código
   // definitivo lo adjudica la base de datos al guardar, porque si dos
@@ -345,19 +353,73 @@ export default function NuevoRegistroView({
             ? `\n[ACTUALIZACIÓN - ${sysDate} ${sysTime}]: ${observaciones.trim()}`
             : `\n[ACTUALIZACIÓN - ${sysDate} ${sysTime}]: Se cargaron nuevos PDF para actualizar el expediente de este paciente recurrente.`;
 
+          const updatedFields: Partial<RegistroError> = {
+            historia_clinica: updatedHC,
+            politerapia_monoterapia: updatedPM,
+            formula_medica: updatedFM,
+            consentimiento_informado: updatedCI,
+            resultados_laboratorio: updatedLAB,
+            resultados_imagenes: updatedIMG,
+            autorizacion_eps: updatedEPS,
+            otros_documentos: updatedOTROS,
+            observaciones: (existing.observaciones || '') + notesLine,
+            tipo_error: '',
+          };
+
           if (onUpdateErrorStatus) {
-            onUpdateErrorStatus(existing.id_registro, 'ENTREGADO_QF', {
-              historia_clinica: updatedHC,
-              politerapia_monoterapia: updatedPM,
-              formula_medica: updatedFM,
-              consentimiento_informado: updatedCI,
-              resultados_laboratorio: updatedLAB,
-              resultados_imagenes: updatedIMG,
-              autorizacion_eps: updatedEPS,
-              otros_documentos: updatedOTROS,
-              observaciones: (existing.observaciones || '') + notesLine,
-              tipo_error: '',
-            });
+            onUpdateErrorStatus(existing.id_registro, 'ENTREGADO_QF', updatedFields);
+          }
+
+          if (onTriggerAiExtraction) {
+            const archivosRelevantes: ArchivoLocalDocIA[] = [];
+            if (hcFile && newHC[0]) {
+              archivosRelevantes.push({
+                categoria: 'historia_clinica',
+                idDocumento: newHC[0].id_documento,
+                file: hcFile,
+              });
+            }
+            if (pmFile && newPM[0]) {
+              archivosRelevantes.push({
+                categoria: 'politerapia_monoterapia',
+                idDocumento: newPM[0].id_documento,
+                file: pmFile,
+              });
+            }
+            if (fmFile && newFM[0]) {
+              archivosRelevantes.push({
+                categoria: 'formula_medica',
+                idDocumento: newFM[0].id_documento,
+                file: fmFile,
+              });
+            }
+            if (labFile && newLAB[0]) {
+              archivosRelevantes.push({
+                categoria: 'resultados_laboratorio',
+                idDocumento: newLAB[0].id_documento,
+                file: labFile,
+              });
+            }
+            if (archivosRelevantes.length > 0) {
+              const statusChanged = existing.estado_actual !== 'ENTREGADO_QF';
+              const registroActualizado: RegistroError = {
+                ...existing,
+                ...updatedFields,
+                estado_actual: 'ENTREGADO_QF',
+                historial_estados: statusChanged
+                  ? [
+                      ...existing.historial_estados,
+                      {
+                        estado: 'ENTREGADO_QF',
+                        fecha: fechaLocalISO(),
+                        hora: new Date().toTimeString().split(' ')[0],
+                        usuario: currentUser.nombre_usuario,
+                      },
+                    ]
+                  : existing.historial_estados,
+              };
+              onTriggerAiExtraction(registroActualizado, archivosRelevantes, 'registro_nuevo');
+            }
           }
           setSuccess(true);
         }
@@ -478,6 +540,42 @@ export default function NuevoRegistroView({
 
         setIdAsignado(idReg);
         onAddError(newRecord);
+
+        if (onTriggerAiExtraction) {
+          const archivosRelevantes: ArchivoLocalDocIA[] = [];
+          if (hcFile && docsHC[0]) {
+            archivosRelevantes.push({
+              categoria: 'historia_clinica',
+              idDocumento: docsHC[0].id_documento,
+              file: hcFile,
+            });
+          }
+          if (pmFile && docsPM[0]) {
+            archivosRelevantes.push({
+              categoria: 'politerapia_monoterapia',
+              idDocumento: docsPM[0].id_documento,
+              file: pmFile,
+            });
+          }
+          if (fmFile && docsFM[0]) {
+            archivosRelevantes.push({
+              categoria: 'formula_medica',
+              idDocumento: docsFM[0].id_documento,
+              file: fmFile,
+            });
+          }
+          if (labFile && docsLAB[0]) {
+            archivosRelevantes.push({
+              categoria: 'resultados_laboratorio',
+              idDocumento: docsLAB[0].id_documento,
+              file: labFile,
+            });
+          }
+          if (archivosRelevantes.length > 0) {
+            onTriggerAiExtraction(newRecord, archivosRelevantes, 'registro_nuevo');
+          }
+        }
+
         setSuccess(true);
       }
 

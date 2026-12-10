@@ -10,6 +10,7 @@ import {
   ErrorStatus,
   UserRole,
   DocumentoAdjunto,
+  RegistrosFiltrosState,
 } from '../types';
 import {
   obtenerEnlacePDF,
@@ -17,6 +18,15 @@ import {
   existeRegistro,
   actualizarRegistroVerificado,
 } from '../dataService';
+import {
+  CONFIG_ESTADO_IA,
+  esCategoriaRelevanteIA,
+  esEvaluacionIAInvalidadaPorDocumentos,
+  obtenerDocumentosRelevantesIA,
+  obtenerEstadoIA,
+  obtenerUltimoEventoIA,
+} from '../lib/iaEvaluacionUtils';
+import type { ArchivoLocalDocIA } from '../lib/expedienteIaService';
 import { fechaLocalISO } from '../utils';
 // Carga diferida: pdf.js y pdf-lib (≈1 MB) solo se descargan al abrir el anotador
 const PdfAnnotatorModal = lazy(() => import('./PdfAnnotatorModal'));
@@ -41,6 +51,8 @@ import {
   Loader2,
   PenLine,
   AlertTriangle,
+  BrainCircuit,
+  FlaskConical,
 } from 'lucide-react';
 
 // Categorías de documentos (las 8)
@@ -93,6 +105,19 @@ interface RegistrosViewProps {
   onDeleteError: (id: string, motivo: string) => Promise<{ ok: boolean; mensaje?: string }>;
   onNavigate: (page: string) => void;
   tiposError: string[];
+  filtrosBandeja?: RegistrosFiltrosState | null;
+  onFiltrosBandejaChange?: (filtros: RegistrosFiltrosState) => void;
+  analyzingAiIds?: Record<string, boolean>;
+  demoAiRecord?: RegistroError | null;
+  onCerrarDemoAi?: () => void;
+  onEvaluarEnLaboratorioIA?: (registro: RegistroError, desdeDetalle: boolean) => void;
+  onAnalizarDocumentosIA?: (registro: RegistroError) => void;
+  onTriggerAiExtraction?: (
+    registro: RegistroError,
+    archivosLocales: ArchivoLocalDocIA[],
+    origen: 'adjunto_documento'
+  ) => void;
+  onProbarDemoBandejaIA?: () => void;
 }
 
 export default function RegistrosView({
@@ -104,12 +129,36 @@ export default function RegistrosView({
   onDeleteError,
   onNavigate,
   tiposError,
+  filtrosBandeja,
+  onFiltrosBandejaChange,
+  analyzingAiIds = {},
+  demoAiRecord = null,
+  onCerrarDemoAi,
+  onEvaluarEnLaboratorioIA,
+  onAnalizarDocumentosIA,
+  onTriggerAiExtraction,
+  onProbarDemoBandejaIA,
 }: RegistrosViewProps) {
-  // Filters state
-  const [searchTerm, setSearchTerm] = useState('');
-  const [filterEps, setFilterEps] = useState('');
+  const isInboxEligible = ['QuimicoFarmaceutico', 'Registro'].includes(currentUser.rol);
+
+  // Filters state (sincronizado con App.tsx para conservar filtros al ir y volver de Laboratorio IA)
+  const [searchTerm, setSearchTerm] = useState(filtrosBandeja?.searchTerm ?? '');
+  const [filterEps, setFilterEps] = useState(filtrosBandeja?.filterEps ?? '');
   const [filterErrorType, setFilterErrorType] = useState('');
-  const [filterStatus, setFilterStatus] = useState('');
+  const [filterStatus, setFilterStatus] = useState(filtrosBandeja?.filterStatus ?? '');
+  const [inboxMode, setInboxMode] = useState<'bandeja' | 'todos'>(
+    filtrosBandeja?.inboxMode ?? (isInboxEligible ? 'bandeja' : 'todos')
+  );
+
+  useEffect(() => {
+    if (!onFiltrosBandejaChange) return;
+    onFiltrosBandejaChange({
+      inboxMode,
+      searchTerm,
+      filterEps,
+      filterStatus,
+    });
+  }, [inboxMode, searchTerm, filterEps, filterStatus, onFiltrosBandejaChange]);
 
   // States for active validation workflow actions
   const [transitionErrorType, setTransitionErrorType] = useState(tiposError[0] || 'Error de dosis');
@@ -196,9 +245,7 @@ export default function RegistrosView({
     setViewerLoading(false);
   };
 
-  // Inbox Mode Toggle
-  const isInboxEligible = ['QuimicoFarmaceutico', 'Registro'].includes(currentUser.rol);
-  const [inboxMode, setInboxMode] = useState<'bandeja' | 'todos'>(isInboxEligible ? 'bandeja' : 'todos');
+  // Modo bandeja ya inicializado arriba junto con los filtros persistentes en sesión
 
   // Filter records based on role and options
   const getFilteredErrors = () => {
@@ -339,10 +386,25 @@ export default function RegistrosView({
 
       onUpdateErrorStatus(selectedError.id_registro, selectedError.estado_actual, updatedFields);
 
-      onSelectError({
+      const registroActualizado: RegistroError = {
         ...selectedError,
         ...updatedFields,
-      });
+      };
+      onSelectError(registroActualizado);
+
+      if (esCategoriaRelevanteIA(newDocCategory) && onTriggerAiExtraction) {
+        onTriggerAiExtraction(
+          registroActualizado,
+          [
+            {
+              categoria: newDocCategory,
+              idDocumento: newDoc.id_documento,
+              file: newDocFile,
+            },
+          ],
+          'adjunto_documento'
+        );
+      }
 
       setNewDocNotes('');
       setNewDocFile(null);
@@ -412,10 +474,15 @@ export default function RegistrosView({
     };
 
     onUpdateErrorStatus(selectedError.id_registro, selectedError.estado_actual, updatedFields);
-    onSelectError({
+    const registroActualizado: RegistroError = {
       ...selectedError,
       ...updatedFields,
-    });
+    };
+    onSelectError(registroActualizado);
+
+    if (esCategoriaRelevanteIA(category) && onTriggerAiExtraction) {
+      onTriggerAiExtraction(registroActualizado, [], 'adjunto_documento');
+    }
   };
 
   // Helper catalogs for filtering
@@ -505,7 +572,7 @@ export default function RegistrosView({
       {!selectedError ? (
         // LIST VIEW
         <div className="space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
             <div>
               <h3 className="text-lg font-bold text-[#F3F4F6]">Bandeja de Fórmulas y Pacientes</h3>
               <p className="text-xs text-[#9CA3AF]">
@@ -513,33 +580,96 @@ export default function RegistrosView({
               </p>
             </div>
 
-            {isInboxEligible && (
-              <div className="inline-flex rounded-lg bg-[#0B1120] p-1 border border-[#1F2937] text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              {onProbarDemoBandejaIA && (
                 <button
-                  id="inbox-view-filter-btn"
-                  onClick={() => setInboxMode('bandeja')}
-                  className={`px-3 py-1.5 rounded-md font-semibold transition ${
-                    inboxMode === 'bandeja'
-                      ? 'bg-blue-600 text-white shadow'
-                      : 'text-[#9CA3AF] hover:text-[#F3F4F6]'
-                  }`}
+                  id="btn-demo-bandeja-ia"
+                  type="button"
+                  onClick={onProbarDemoBandejaIA}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0B1120] hover:bg-[#1F2937] border border-cyan-500/40 text-xs font-semibold text-[#22D3EE] transition"
                 >
-                  Mi Bandeja Acciones
+                  <FlaskConical className="w-3.5 h-3.5" aria-hidden="true" />
+                  Probar conexión Bandeja → IA (caso ficticio)
                 </button>
-                <button
-                  id="all-view-filter-btn"
-                  onClick={() => setInboxMode('todos')}
-                  className={`px-3 py-1.5 rounded-md font-semibold transition ${
-                    inboxMode === 'todos'
-                      ? 'bg-blue-600 text-white shadow'
-                      : 'text-[#9CA3AF] hover:text-[#F3F4F6]'
-                  }`}
-                >
-                  Todos los Pacientes
-                </button>
-              </div>
-            )}
+              )}
+
+              {isInboxEligible && (
+                <div className="inline-flex rounded-lg bg-[#0B1120] p-1 border border-[#1F2937] text-xs">
+                  <button
+                    id="inbox-view-filter-btn"
+                    onClick={() => setInboxMode('bandeja')}
+                    className={`px-3 py-1.5 rounded-md font-semibold transition ${
+                      inboxMode === 'bandeja'
+                        ? 'bg-blue-600 text-white shadow'
+                        : 'text-[#9CA3AF] hover:text-[#F3F4F6]'
+                    }`}
+                  >
+                    Mi Bandeja Acciones
+                  </button>
+                  <button
+                    id="all-view-filter-btn"
+                    onClick={() => setInboxMode('todos')}
+                    className={`px-3 py-1.5 rounded-md font-semibold transition ${
+                      inboxMode === 'todos'
+                        ? 'bg-blue-600 text-white shadow'
+                        : 'text-[#9CA3AF] hover:text-[#F3F4F6]'
+                    }`}
+                  >
+                    Todos los Pacientes
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
+
+          {demoAiRecord && (
+            <div
+              id="demo-ia-session-banner"
+              className="bg-[#0B1120] border border-cyan-500/40 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+            >
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/35 text-cyan-300">
+                    Demo Ficticia en Memoria (Sin Supabase)
+                  </span>
+                  <span className="font-mono text-xs font-bold text-[#22D3EE]">
+                    {demoAiRecord.id_registro}
+                  </span>
+                  <span
+                    className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                      CONFIG_ESTADO_IA[obtenerEstadoIA(demoAiRecord)].badgeClass
+                    }`}
+                  >
+                    {CONFIG_ESTADO_IA[obtenerEstadoIA(demoAiRecord)].etiqueta}
+                  </span>
+                </div>
+                <p className="text-xs text-[#9CA3AF]">
+                  Caso sintético local para validar Bandeja → Laboratorio IA → alerta interna QF sin escribir datos de pacientes reales.
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                {onEvaluarEnLaboratorioIA && (
+                  <button
+                    type="button"
+                    onClick={() => onEvaluarEnLaboratorioIA(demoAiRecord, false)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#22D3EE] hover:bg-[#06B6D4] text-[#0B1120] text-xs font-bold transition"
+                  >
+                    <BrainCircuit className="w-3.5 h-3.5" aria-hidden="true" />
+                    Evaluar en Laboratorio IA
+                  </button>
+                )}
+                {onCerrarDemoAi && (
+                  <button
+                    type="button"
+                    onClick={onCerrarDemoAi}
+                    className="px-2.5 py-1.5 rounded-lg border border-[#1F2937] text-xs text-[#9CA3AF] hover:text-white transition"
+                  >
+                    Cerrar demo
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
 
           {/* Filtering bar */}
           <div className="bg-[#131B2E] border border-[#1F2937] rounded-xl p-4 grid grid-cols-1 md:grid-cols-4 gap-3">
@@ -609,6 +739,7 @@ export default function RegistrosView({
                       <th className="p-4">Hallazgo QF</th>
                       <th className="p-4">Origen</th>
                       <th className="p-4">Estado Actual</th>
+                      <th className="p-4">Estado IA</th>
                       <th className="p-4 text-right">Acción</th>
                     </tr>
                   </thead>
@@ -619,6 +750,9 @@ export default function RegistrosView({
                         badgeBg: 'bg-gray-500/10 border-gray-500/20',
                         badgeText: 'text-gray-400',
                       };
+                      const estadoIA = obtenerEstadoIA(err);
+                      const confIA = CONFIG_ESTADO_IA[estadoIA];
+                      const analizando = Boolean(analyzingAiIds[err.id_registro]);
 
                       return (
                         <tr
@@ -656,18 +790,50 @@ export default function RegistrosView({
                               {statusConf.nombre}
                             </span>
                           </td>
+                          <td className="p-4">
+                            {analizando ? (
+                              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-semibold border bg-blue-500/15 border-blue-500/35 text-blue-300">
+                                <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                                Analizando PDF…
+                              </span>
+                            ) : (
+                              <span
+                                title={confIA.descripcion}
+                                className={`inline-flex items-center px-2.5 py-1 rounded-full text-[10px] font-semibold border ${confIA.badgeClass}`}
+                              >
+                                {confIA.etiqueta}
+                              </span>
+                            )}
+                          </td>
                           <td className="p-4 text-right">
-                            <button
-                              id={`inspect-btn-${err.id_registro}`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onSelectError(err);
-                              }}
-                              className="p-1.5 text-blue-400 hover:text-blue-300 hover:bg-[#1F2937] rounded-md transition inline-flex items-center gap-1 text-[11px] font-medium"
-                            >
-                              <span>Ver</span>
-                              <ChevronRight className="w-4 h-4" />
-                            </button>
+                            <div className="inline-flex items-center justify-end gap-1.5">
+                              {onEvaluarEnLaboratorioIA && (
+                                <button
+                                  id={`eval-ia-btn-${err.id_registro}`}
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onEvaluarEnLaboratorioIA(err, false);
+                                  }}
+                                  className="px-2 py-1 text-cyan-300 hover:text-[#0B1120] hover:bg-[#22D3EE] bg-[#0B1120] border border-cyan-500/30 rounded-md transition inline-flex items-center gap-1 text-[10px] font-semibold whitespace-nowrap"
+                                  title="Abrir expediente en Laboratorio IA experimental"
+                                >
+                                  <BrainCircuit className="w-3 h-3" aria-hidden="true" />
+                                  <span>Evaluar en Laboratorio IA</span>
+                                </button>
+                              )}
+                              <button
+                                id={`inspect-btn-${err.id_registro}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onSelectError(err);
+                                }}
+                                className="p-1.5 text-blue-400 hover:text-blue-300 hover:bg-[#1F2937] rounded-md transition inline-flex items-center gap-1 text-[11px] font-medium"
+                              >
+                                <span>Ver</span>
+                                <ChevronRight className="w-4 h-4" />
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       );
@@ -854,6 +1020,121 @@ export default function RegistrosView({
                   )}
                 </div>
               </div>
+
+              {/* Panel resumen Evaluación IA Experimental (R-CHOP Ciclo 4) */}
+              {(() => {
+                const estadoIA = obtenerEstadoIA(selectedError);
+                const confIA = CONFIG_ESTADO_IA[estadoIA];
+                const ultimoIA = obtenerUltimoEventoIA(selectedError)?.evaluacion_ia ?? null;
+                const invalidado = esEvaluacionIAInvalidadaPorDocumentos(selectedError);
+                const docsRel = obtenerDocumentosRelevantesIA(selectedError);
+                const analizandoActual = Boolean(analyzingAiIds[selectedError.id_registro]);
+
+                return (
+                  <div
+                    id="expedient-ia-summary-card"
+                    className="bg-[#131B2E] border border-[#22D3EE]/30 rounded-xl p-5 space-y-3"
+                  >
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-[#1F2937] pb-3">
+                      <div className="flex items-center gap-2.5">
+                        <div className="p-2 rounded-lg bg-[#22D3EE]/10 text-[#22D3EE]">
+                          <BrainCircuit className="w-4 h-4" aria-hidden="true" />
+                        </div>
+                        <div>
+                          <h4 className="text-sm font-bold text-[#F3F4F6]">
+                            Evaluación IA Experimental (R-CHOP Ciclo 4)
+                          </h4>
+                          <p className="text-[11px] text-[#9CA3AF]">
+                            Herramienta académica sin validación clínica · {docsRel.length} soporte(s) relevante(s) en expediente
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        {analizandoActual ? (
+                          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold border bg-blue-500/15 border-blue-500/35 text-blue-300">
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                            Analizando PDF…
+                          </span>
+                        ) : (
+                          <span
+                            className={`inline-flex items-center px-2.5 py-1 rounded-full text-[11px] font-semibold border ${confIA.badgeClass}`}
+                          >
+                            {confIA.etiqueta}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {invalidado && ultimoIA && (
+                      <div className="p-2.5 rounded-lg bg-amber-950/30 border border-amber-500/35 text-xs text-amber-200 flex items-start gap-2">
+                        <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" aria-hidden="true" />
+                        <span>
+                          Los documentos relevantes cambiaron después de la última revisión IA; cualquier puntaje anterior quedó invalidado y requiere nueva confirmación QF.
+                        </span>
+                      </div>
+                    )}
+
+                    {ultimoIA && !invalidado && typeof ultimoIA.puntaje === 'number' && (
+                      <div className="bg-[#0B1120] border border-[#1F2937] rounded-lg p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                        <div>
+                          <span className="block text-[10px] uppercase tracking-wider text-[#9CA3AF]">
+                            Puntaje experimental no calibrado
+                          </span>
+                          <span className="text-sm font-bold font-mono text-[#F3F4F6]">
+                            {ultimoIA.puntaje.toFixed(4)}
+                          </span>{' '}
+                          <span className="text-[11px] text-[#9CA3AF]">
+                            (ref. experimental: {ultimoIA.umbral_referencia ?? 0.5})
+                          </span>
+                        </div>
+                        <span
+                          className={`text-xs font-semibold ${
+                            ultimoIA.alerta_qf ? 'text-red-300' : 'text-cyan-200'
+                          }`}
+                        >
+                          {ultimoIA.resultado_texto}
+                        </span>
+                      </div>
+                    )}
+
+                    {ultimoIA?.resumen_motivo && (
+                      <p className="text-xs text-[#9CA3AF]">{ultimoIA.resumen_motivo}</p>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                      {onAnalizarDocumentosIA && (
+                        <button
+                          id="btn-analizar-docs-ia"
+                          type="button"
+                          disabled={analizandoActual}
+                          onClick={() => onAnalizarDocumentosIA(selectedError)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0B1120] hover:bg-[#1F2937] disabled:opacity-50 border border-[#1F2937] text-xs font-semibold text-[#D1D5DB] transition"
+                        >
+                          <RefreshCw
+                            className={`w-3.5 h-3.5 text-[#22D3EE] ${
+                              analizandoActual ? 'animate-spin' : ''
+                            }`}
+                            aria-hidden="true"
+                          />
+                          Analizar documentos
+                        </button>
+                      )}
+                      {onEvaluarEnLaboratorioIA && (
+                        <button
+                          id="btn-evaluar-lab-ia"
+                          type="button"
+                          onClick={() => onEvaluarEnLaboratorioIA(selectedError, true)}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#22D3EE] hover:bg-[#06B6D4] text-[#0B1120] text-xs font-bold transition"
+                        >
+                          <BrainCircuit className="w-3.5 h-3.5" aria-hidden="true" />
+                          Evaluar en Laboratorio IA
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* PDF Document Management */}
               <div className="bg-[#131B2E] border border-[#1F2937] rounded-xl p-6 space-y-6">
@@ -1183,6 +1464,45 @@ export default function RegistrosView({
 
                 <div className="relative border-l-2 border-[#1F2937] pl-5 ml-2.5 space-y-6 py-2">
                   {selectedError.historial_estados.map((hist, idx) => {
+                    if (hist.tipo_evento === 'evaluacion_ia' && hist.evaluacion_ia) {
+                      const ev = hist.evaluacion_ia;
+                      const confIA = CONFIG_ESTADO_IA[ev.estado_ia];
+                      const confEstadoReal = STATUS_CONFIGS[hist.estado];
+                      return (
+                        <div key={idx} className="relative">
+                          <div className="absolute -left-[27px] top-0.5 w-3.5 h-3.5 rounded-full border-2 border-[#131B2E] bg-[#22D3EE]" />
+                          <div className="text-xs space-y-1 bg-[#0B1120] border border-cyan-500/25 rounded-lg p-2.5">
+                            <div className="flex flex-wrap items-center justify-between gap-1">
+                              <span className="text-[10px] font-bold uppercase tracking-wider text-[#22D3EE]">
+                                Auditoría IA
+                              </span>
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[9px] font-semibold border ${confIA.badgeClass}`}
+                              >
+                                {confIA.etiqueta}
+                              </span>
+                            </div>
+                            {ev.resultado_texto && (
+                              <p className="text-[11px] font-semibold text-[#F3F4F6] leading-snug">
+                                {ev.resultado_texto}
+                              </p>
+                            )}
+                            {ev.resumen_motivo && (
+                              <p className="text-[10px] text-[#9CA3AF] leading-snug">
+                                {ev.resumen_motivo}
+                              </p>
+                            )}
+                            <span className="block text-[10px] text-gray-500 font-mono">
+                              {hist.fecha} a las {hist.hora} · Por: {hist.usuario}
+                            </span>
+                            <span className="block text-[9px] text-gray-500">
+                              Estado del trámite: {confEstadoReal?.nombre || hist.estado}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    }
+
                     const conf = STATUS_CONFIGS[hist.estado] || {
                       nombre: hist.estado,
                       color: 'gray',
@@ -1453,14 +1773,30 @@ export default function RegistrosView({
           tipo={activeViewDoc.category}
           usuario={currentUser.nombre_usuario}
           onClose={() => setAnnotating(false)}
-          onSaved={(camposDoc) => {
+          onSaved={(camposDoc, archivo) => {
             const categoria = activeViewDoc.category;
             const arrActualizado = ((selectedError[categoria] as DocumentoAdjunto[]) || []).map((d) =>
               d.id_documento === activeViewDoc.doc.id_documento ? { ...d, ...camposDoc } : d
             );
             const updatedFields: Partial<RegistroError> = { [categoria]: arrActualizado };
             onUpdateErrorStatus(selectedError.id_registro, selectedError.estado_actual, updatedFields);
-            onSelectError({ ...selectedError, ...updatedFields });
+            const registroActualizado: RegistroError = { ...selectedError, ...updatedFields };
+            onSelectError(registroActualizado);
+            if (esCategoriaRelevanteIA(categoria) && onTriggerAiExtraction) {
+              onTriggerAiExtraction(
+                registroActualizado,
+                archivo
+                  ? [
+                      {
+                        categoria,
+                        idDocumento: activeViewDoc.doc.id_documento,
+                        file: archivo,
+                      },
+                    ]
+                  : [],
+                'adjunto_documento'
+              );
+            }
             setAnnotating(false);
             closeViewer();
           }}

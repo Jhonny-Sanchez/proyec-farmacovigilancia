@@ -35,12 +35,44 @@ import type {
 import { extraerYParsearArchivoPdf } from '../lib/pdfNeutropeniaBrowser';
 import {
   descargarPdfFicticioDemo,
+  type FilaExtraccionVariablePdf,
+  type ResultadoExtraccionMultiDoc,
   type ResultadoExtraccionPdf,
 } from '../lib/pdfNeutropeniaParser';
+import {
+  CONFIG_ESTADO_IA,
+  ETIQUETAS_CATEGORIA_IA,
+  UMBRAL_EXPERIMENTAL_DEFAULT,
+  alcanceEstaConfirmado,
+  alcanceTieneRechazo,
+  calcularHashModelo,
+  construirEventoIA,
+  ejecutarEvaluacionExpedienteConfirmada,
+  puedeRolEvaluarYGuardarIA,
+} from '../lib/iaEvaluacionUtils';
+import {
+  STATUS_CONFIGS,
+  type AlcanceEvaluacionIA,
+  type ExpedienteIAContexto,
+  type ProcedenciaVariableIA,
+  type StateHistoryItem,
+  type UserRole,
+} from '../types';
 
 interface LaboratorioIAViewProps {
   modoPublico?: boolean;
   onVolverInicio?: () => void;
+  expedienteContexto?: ExpedienteIAContexto | null;
+  extraccionExpediente?: ResultadoExtraccionMultiDoc | null;
+  analizandoDocumentos?: boolean;
+  currentUserRole?: UserRole;
+  onAnalizarDocumentosExpediente?: () => Promise<void> | void;
+  onGuardarEventoIA?: (
+    idRegistro: string,
+    evento: StateHistoryItem
+  ) => Promise<{ ok: boolean; mensaje?: string; eventoGuardado?: StateHistoryItem }>;
+  onVolverExpediente?: () => void;
+  onSalirDemoFicticio?: () => void;
 }
 
 type CuadranteMatriz = 'vp' | 'fn' | 'fp' | 'vn';
@@ -217,7 +249,20 @@ function formatearValorJSON(valor: string | number): string {
 export default function LaboratorioIAView({
   modoPublico = false,
   onVolverInicio,
+  expedienteContexto = null,
+  extraccionExpediente = null,
+  analizandoDocumentos = false,
+  currentUserRole = 'Consulta',
+  onAnalizarDocumentosExpediente,
+  onGuardarEventoIA,
+  onVolverExpediente,
+  onSalirDemoFicticio,
 }: LaboratorioIAViewProps) {
+  // Aislamiento estricto: en vista pública jamás se lee ni renderiza contexto de expediente
+  const expedienteActivo = modoPublico ? null : expedienteContexto;
+  const extraccionActiva = modoPublico ? null : extraccionExpediente;
+  const puedeEvaluarQF = !modoPublico && puedeRolEvaluarYGuardarIA(currentUserRole);
+
   const [cuadranteActivo, setCuadranteActivo] = useState<CuadranteMatriz>('vp');
   const detalleActivo = CUADRANTES_MATRIZ[cuadranteActivo];
 
@@ -236,6 +281,32 @@ export default function LaboratorioIAView({
   const [errorFormulario, setErrorFormulario] = useState<string | null>(null);
   const [resultadoExperimental, setResultadoExperimental] =
     useState<ResultadoCalculoExperimental | null>(null);
+
+  // Estado específico de revisión QF en modo expediente
+  const [procedenciaCampos, setProcedenciaCampos] = useState<Record<string, ProcedenciaVariableIA>>({});
+  const [conflictosActivos, setConflictosActivos] = useState<
+    Record<string, FilaExtraccionVariablePdf>
+  >({});
+  const [candidatosActivos, setCandidatosActivos] = useState<
+    Record<string, FilaExtraccionVariablePdf>
+  >({});
+  const [alcanceQF, setAlcanceQF] = useState<AlcanceEvaluacionIA>({
+    es_dlbcl: null,
+    esquema_r_chop: null,
+    prediccion_ciclo_4: null,
+    predictores_previos_ciclo1: null,
+  });
+  const [confirmacionDatosQF, setConfirmacionDatosQF] = useState(false);
+  const [guardandoEvaluacionIA, setGuardandoEvaluacionIA] = useState(false);
+  const [errorGuardadoIA, setErrorGuardadoIA] = useState<string | null>(null);
+  const [mensajeGuardadoIA, setMensajeGuardadoIA] = useState<string | null>(null);
+  const [resultadoExpedienteLocal, setResultadoExpedienteLocal] = useState<{
+    puntaje: number;
+    umbral: number;
+    senalPositiva: boolean;
+    resultadoTexto: string;
+    guardadoConfirmado: boolean;
+  } | null>(null);
 
   // Estado del módulo «Demostración desde PDF ficticio»
   const [nombreArchivoPdf, setNombreArchivoPdf] = useState<string | null>(null);
@@ -351,6 +422,140 @@ export default function LaboratorioIAView({
     resultadoVerificacion !== null &&
     resultadoVerificacion.casos === 101;
 
+  // Sincronizar campos editables, procedencia, candidatos, conflictos y confirmación previa cuando se abre un expediente
+  useEffect(() => {
+    if (!formularioHabilitado || !paqueteModelo) return;
+
+    if (!expedienteActivo) {
+      setProcedenciaCampos({});
+      setConflictosActivos({});
+      setCandidatosActivos({});
+      setAlcanceQF({
+        es_dlbcl: null,
+        esquema_r_chop: null,
+        prediccion_ciclo_4: null,
+        predictores_previos_ciclo1: null,
+      });
+      setConfirmacionDatosQF(false);
+      setErrorGuardadoIA(null);
+      setMensajeGuardadoIA(null);
+      setResultadoExpedienteLocal(null);
+      return;
+    }
+
+    const ultimo = expedienteActivo.ultimo_evento_ia;
+    const usarRevisionGuardada =
+      Boolean(ultimo?.confirmacion_qf?.confirmado) &&
+      !expedienteActivo.invalidado_por_documentos &&
+      Boolean(ultimo?.variables_revisadas);
+
+    const valoresOrigen: Record<string, string | number | null> = usarRevisionGuardada
+      ? ultimo!.variables_revisadas!
+      : extraccionActiva?.registro ?? {};
+
+    const numInit: Record<string, string> = {};
+    const catInit: Record<string, string> = {};
+    for (const campo of camposFormulario) {
+      const val = Object.prototype.hasOwnProperty.call(valoresOrigen, campo.nombre)
+        ? valoresOrigen[campo.nombre]
+        : null;
+      if (campo.esCategorico) {
+        if (val === null || val === undefined) {
+          catInit[campo.nombre] = '';
+        } else {
+          const idx = campo.categorias.findIndex((c) => Object.is(c, val));
+          catInit[campo.nombre] = idx !== -1 ? String(idx) : '';
+        }
+      } else {
+        numInit[campo.nombre] =
+          typeof val === 'number' && Number.isFinite(val) ? String(val) : '';
+      }
+    }
+
+    setBorradoresNumericos(numInit);
+    setIndicesCategoricos(catInit);
+    setCasoPruebaTecnicaActivo(false);
+    setOrigenFormulario({ tipo: 'manual' });
+    setErrorFormulario(null);
+    setResultadoExperimental(null);
+    setErrorGuardadoIA(null);
+    setMensajeGuardadoIA(null);
+
+    const mapaProc: Record<string, ProcedenciaVariableIA> = {};
+    const mapaConflictos: Record<string, FilaExtraccionVariablePdf> = {};
+    const mapaCandidatos: Record<string, FilaExtraccionVariablePdf> = {};
+
+    if (!usarRevisionGuardada && extraccionActiva) {
+      for (const fila of extraccionActiva.filas) {
+        const f0 = fila.fuentes?.[0];
+        if (f0) {
+          mapaProc[fila.nombre] = {
+            campo: fila.nombre,
+            categoria: f0.categoria ?? 'historia_clinica',
+            nombre_archivo: f0.nombre_archivo,
+            pagina: f0.pagina,
+            metodo: f0.origenTipo,
+          };
+        }
+        if (fila.estado === 'conflicto') {
+          mapaConflictos[fila.nombre] = fila;
+        }
+        if (fila.estado === 'candidato_revisar') {
+          mapaCandidatos[fila.nombre] = fila;
+        }
+      }
+    } else if (usarRevisionGuardada && ultimo?.procedencia_resumen) {
+      for (const p of ultimo.procedencia_resumen) {
+        mapaProc[p.campo] = p;
+      }
+    }
+
+    setProcedenciaCampos(mapaProc);
+    setConflictosActivos(mapaConflictos);
+    setCandidatosActivos(mapaCandidatos);
+
+    if (ultimo && !expedienteActivo.invalidado_por_documentos && ultimo.alcance) {
+      setAlcanceQF({ ...ultimo.alcance });
+    } else {
+      setAlcanceQF({
+        es_dlbcl: null,
+        esquema_r_chop: null,
+        prediccion_ciclo_4: null,
+        predictores_previos_ciclo1: null,
+      });
+    }
+
+    if (
+      usarRevisionGuardada &&
+      ultimo &&
+      typeof ultimo.puntaje === 'number' &&
+      Number.isFinite(ultimo.puntaje)
+    ) {
+      setConfirmacionDatosQF(true);
+      setResultadoExpedienteLocal({
+        puntaje: ultimo.puntaje,
+        umbral: ultimo.umbral_referencia ?? UMBRAL_EXPERIMENTAL_DEFAULT,
+        senalPositiva: Boolean(ultimo.alerta_qf),
+        resultadoTexto: ultimo.resultado_texto || '',
+        guardadoConfirmado: true,
+      });
+    } else {
+      setConfirmacionDatosQF(false);
+      setResultadoExpedienteLocal(null);
+    }
+  }, [
+    formularioHabilitado,
+    paqueteModelo,
+    camposFormulario,
+    expedienteActivo?.id_registro,
+    expedienteActivo?.documentos_fingerprint,
+    expedienteActivo?.invalidado_por_documentos,
+    expedienteActivo?.ultimo_evento_ia?.fecha_evento,
+    expedienteActivo?.ultimo_evento_ia?.hora_evento,
+    expedienteActivo?.ultimo_evento_ia?.estado_ia,
+    extraccionActiva,
+  ]);
+
   const mensajeBannerEducativo = formularioHabilitado
     ? `${EXPERIMENTO_RCHOP.avisoEducativoBase}. Modelo local conectado para demostración académica`
     : estadoPaquete === 'error'
@@ -367,11 +572,56 @@ export default function LaboratorioIAView({
     });
   }, [camposFormulario, indicesCategoricos, borradoresNumericos]);
 
-  const marcarCampoModificado = () => {
+  const faltantesEnFormularioCount = useMemo(() => {
+    if (!camposFormulario.length) return 26;
+    let faltantes = 0;
+    for (const campo of camposFormulario) {
+      if (campo.esCategorico) {
+        if ((indicesCategoricos[campo.nombre] ?? '') === '') faltantes += 1;
+      } else {
+        if ((borradoresNumericos[campo.nombre] ?? '').trim() === '') faltantes += 1;
+      }
+    }
+    return faltantes;
+  }, [camposFormulario, indicesCategoricos, borradoresNumericos]);
+
+  const marcarCampoModificado = (nombreCampo?: string) => {
     setCasoPruebaTecnicaActivo(false);
     setOrigenFormulario({ tipo: 'manual' });
     setErrorFormulario(null);
     setResultadoExperimental(null);
+
+    if (expedienteActivo) {
+      // Editar cualquier variable invalida el puntaje previo y la confirmación QF
+      setConfirmacionDatosQF(false);
+      setResultadoExpedienteLocal(null);
+      setMensajeGuardadoIA(null);
+      setErrorGuardadoIA(null);
+      if (nombreCampo) {
+        setProcedenciaCampos((prev) => ({
+          ...prev,
+          [nombreCampo]: {
+            campo: nombreCampo,
+            categoria: 'manual',
+            nombre_archivo: 'Edición manual QF',
+            pagina: null,
+            metodo: 'edicion_qf',
+          },
+        }));
+        setConflictosActivos((prev) => {
+          if (!prev[nombreCampo]) return prev;
+          const copia = { ...prev };
+          delete copia[nombreCampo];
+          return copia;
+        });
+        setCandidatosActivos((prev) => {
+          if (!prev[nombreCampo]) return prev;
+          const copia = { ...prev };
+          delete copia[nombreCampo];
+          return copia;
+        });
+      }
+    }
   };
 
   const reiniciarBorradoresFormulario = (paquete: PaqueteModeloNeutropenia) => {
@@ -395,6 +645,13 @@ export default function LaboratorioIAView({
     setOrigenFormulario({ tipo: 'manual' });
     setErrorFormulario(null);
     setResultadoExperimental(null);
+    if (expedienteActivo) {
+      setConfirmacionDatosQF(false);
+      setResultadoExpedienteLocal(null);
+      setMensajeGuardadoIA(null);
+      setErrorGuardadoIA(null);
+      setProcedenciaCampos({});
+    }
   };
 
   const cargarCasoPruebaTecnica = () => {
@@ -636,6 +893,221 @@ export default function LaboratorioIAView({
     }
   };
 
+  const leerValoresActualesFormulario = (): RegistroEntradaNeutropenia => {
+    const registro: RegistroEntradaNeutropenia = {};
+    for (const campo of camposFormulario) {
+      if (campo.esCategorico) {
+        const idxStr = indicesCategoricos[campo.nombre] ?? '';
+        if (idxStr === '') {
+          registro[campo.nombre] = null;
+        } else {
+          const idx = Number(idxStr);
+          registro[campo.nombre] =
+            Number.isInteger(idx) && idx >= 0 && idx < campo.categorias.length
+              ? campo.categorias[idx]
+              : null;
+        }
+      } else {
+        const raw = (borradoresNumericos[campo.nombre] ?? '').trim();
+        if (raw === '') {
+          registro[campo.nombre] = null;
+        } else {
+          const num = Number(raw);
+          registro[campo.nombre] = Number.isFinite(num) ? num : null;
+        }
+      }
+    }
+    return registro;
+  };
+
+  const aplicarValorConflicto = (
+    nombreCampo: string,
+    valor: ValorEntradaNeutropenia,
+    fuente: {
+      categoria?: ProcedenciaVariableIA['categoria'];
+      nombre_archivo: string;
+      pagina: number | null;
+      origenTipo: ProcedenciaVariableIA['metodo'];
+    }
+  ) => {
+    const campo = camposFormulario.find((c) => c.nombre === nombreCampo);
+    if (!campo) return;
+
+    if (campo.esCategorico) {
+      const idx = campo.categorias.findIndex((c) => Object.is(c, valor));
+      if (idx !== -1) {
+        setIndicesCategoricos((prev) => ({ ...prev, [nombreCampo]: String(idx) }));
+      }
+    } else if (typeof valor === 'number' && Number.isFinite(valor)) {
+      setBorradoresNumericos((prev) => ({ ...prev, [nombreCampo]: String(valor) }));
+    }
+
+    setConfirmacionDatosQF(false);
+    setResultadoExpedienteLocal(null);
+    setMensajeGuardadoIA(null);
+    setErrorGuardadoIA(null);
+    setProcedenciaCampos((prev) => ({
+      ...prev,
+      [nombreCampo]: {
+        campo: nombreCampo,
+        categoria: fuente.categoria ?? 'historia_clinica',
+        nombre_archivo: fuente.nombre_archivo,
+        pagina: fuente.pagina,
+        metodo: fuente.origenTipo,
+      },
+    }));
+    setConflictosActivos((prev) => {
+      const copia = { ...prev };
+      delete copia[nombreCampo];
+      return copia;
+    });
+  };
+
+  const manejarGuardarFueraDeAlcance = async () => {
+    if (!expedienteActivo || !onGuardarEventoIA || !puedeEvaluarQF) return;
+    setErrorGuardadoIA(null);
+    setMensajeGuardadoIA(null);
+    setGuardandoEvaluacionIA(true);
+
+    try {
+      const evento = construirEventoIA(
+        { estado_actual: expedienteActivo.estado_actual },
+        currentUserRole,
+        {
+          estado_ia: 'fuera_de_alcance',
+          origen: expedienteActivo.es_demo_ficticio ? 'demo_ficticio' : 'evaluacion_qf',
+          documentos_fingerprint: expedienteActivo.documentos_fingerprint,
+          modelo_formato: paqueteModelo?.format,
+          modelo_hash: paqueteModelo ? calcularHashModelo(paqueteModelo) : undefined,
+          umbral_referencia: paqueteModelo?.historical_threshold ?? UMBRAL_EXPERIMENTAL_DEFAULT,
+          puntaje: null,
+          alerta_qf: false,
+          alcance: {
+            ...alcanceQF,
+            motivo_fuera_alcance:
+              'Expediente marcado como fuera de alcance del modelo DLBCL R-CHOP ciclo 4; se bloquea puntuar.',
+          },
+          resumen_motivo:
+            'Fuera de alcance: expediente distinto de DLBCL R-CHOP ciclo 4 con predictores previos/ciclo 1. No se ejecuta puntuar.',
+          invalidado_por_cambio_documental: false,
+        }
+      );
+
+      const guardado = await onGuardarEventoIA(expedienteActivo.id_registro, evento);
+      if (!guardado.ok) {
+        setErrorGuardadoIA(guardado.mensaje || 'No se pudo guardar el estado Fuera de alcance.');
+        return;
+      }
+      setResultadoExpedienteLocal(null);
+      setMensajeGuardadoIA(
+        expedienteActivo.es_demo_ficticio
+          ? 'Demo actualizada en memoria como Fuera de alcance (sin puntuar).'
+          : 'Expediente registrado como Fuera de alcance en historial_estados (sin puntuar).'
+      );
+    } finally {
+      setGuardandoEvaluacionIA(false);
+    }
+  };
+
+  const manejarConfirmarYGuardarExpediente = async () => {
+    if (!expedienteActivo || !onGuardarEventoIA) return;
+    setErrorGuardadoIA(null);
+    setMensajeGuardadoIA(null);
+    setErrorFormulario(null);
+
+    const valores = leerValoresActualesFormulario();
+    const conflictosRestantes = Object.keys(conflictosActivos).length;
+    const requiereOCR = Boolean(
+      extraccionActiva && extraccionActiva.documentosSinTexto.length > 0
+    );
+    const errorLectura = Boolean(
+      extraccionActiva && extraccionActiva.documentosConError.length > 0
+    );
+
+    const ejecucion = ejecutarEvaluacionExpedienteConfirmada({
+      registro: {
+        id_registro: expedienteActivo.id_registro,
+        fecha_registro: '',
+        hora_registro: '',
+        usuario_registro: '',
+        nombre_paciente: '',
+        apellidos_paciente: '',
+        numero_documento: '',
+        eps: '',
+        medico: '',
+        tipo_error: '',
+        origen_formula: 'Sala de Quimioterapia',
+        estado_actual: expedienteActivo.estado_actual,
+        historial_estados: [],
+        historia_clinica: [],
+        politerapia_monoterapia: [],
+        formula_medica: [],
+        consentimiento_informado: [],
+        resultados_laboratorio: [],
+        resultados_imagenes: [],
+        autorizacion_eps: [],
+        otros_documentos: [],
+      },
+      usuario: currentUserRole,
+      rolUsuario: currentUserRole,
+      paqueteVerificado: formularioHabilitado,
+      paquete: paqueteModelo,
+      valores,
+      alcance: alcanceQF,
+      confirmacionDatos: confirmacionDatosQF,
+      conflictosCount: conflictosRestantes,
+      invalidasCount: 0,
+      requiereOCR,
+      errorLectura,
+      procedenciaResumen: Object.values(procedenciaCampos),
+      origen: expedienteActivo.es_demo_ficticio ? 'demo_ficticio' : 'evaluacion_qf',
+    });
+
+    if (!ejecucion.ok) {
+      const fallo = ejecucion as Extract<typeof ejecucion, { ok: false }>;
+      setErrorGuardadoIA(fallo.motivo);
+      return;
+    }
+
+    // Reemplazar documentos_fingerprint con el del expediente real/demo
+    const eventoConFp: StateHistoryItem = {
+      ...ejecucion.evento,
+      evaluacion_ia: ejecucion.evento.evaluacion_ia
+        ? {
+            ...ejecucion.evento.evaluacion_ia,
+            documentos_fingerprint: expedienteActivo.documentos_fingerprint,
+          }
+        : undefined,
+    };
+
+    setGuardandoEvaluacionIA(true);
+    try {
+      const guardado = await onGuardarEventoIA(expedienteActivo.id_registro, eventoConFp);
+      if (!guardado.ok) {
+        setErrorGuardadoIA(
+          guardado.mensaje || 'Error al guardar la evaluación IA en el servidor.'
+        );
+        return;
+      }
+
+      const ev = eventoConFp.evaluacion_ia!;
+      setResultadoExpedienteLocal({
+        puntaje: ejecucion.puntaje,
+        umbral: ev.umbral_referencia ?? UMBRAL_EXPERIMENTAL_DEFAULT,
+        senalPositiva: Boolean(ev.alerta_qf),
+        resultadoTexto: ev.resultado_texto || '',
+        guardadoConfirmado: true,
+      });
+      setMensajeGuardadoIA(
+        expedienteActivo.es_demo_ficticio
+          ? 'Evaluación IA de demostración completada en memoria (sin escritura en Supabase).'
+          : 'Evaluación IA guardada correctamente en historial_estados (sin modificar el estado del trámite).'
+      );
+    } finally {
+      setGuardandoEvaluacionIA(false);
+    }
+  };
+
   return (
     <div
       className={
@@ -716,23 +1188,198 @@ export default function LaboratorioIAView({
               <span aria-hidden="true">·</span>
               <span>Esquema R-CHOP (Ciclo 4)</span>
               <span aria-hidden="true">·</span>
-              <span>Resultados históricos de Colab y motor local</span>
+              <span>
+                {expedienteActivo
+                  ? `Revisión de expediente ${expedienteActivo.id_registro}`
+                  : 'Resultados históricos de Colab y motor local'}
+              </span>
             </div>
             <h2 className="text-2xl sm:text-3xl font-bold tracking-tight text-[#F3F4F6]">
               {EXPERIMENTO_RCHOP.titulo}
             </h2>
             <p className="text-sm text-[#9CA3AF] leading-relaxed">
-              {EXPERIMENTO_RCHOP.subtitulo}. Presentación fiel de los registros históricos evaluados
-              en Colab (archivo CSV) y ejecución local del paquete convertido únicamente para casos
-              ficticios, sin consultas a historias clínicas ni a Supabase.
+              {expedienteActivo
+                ? 'Modo de revisión asistida en navegador sobre documentos PDF relevantes del expediente seleccionado. Requiere verificación humana de las 26 variables y confirmación de alcance por QF/Administrador.'
+                : `${EXPERIMENTO_RCHOP.subtitulo}. Presentación fiel de los registros históricos evaluados en Colab (archivo CSV) y ejecución local del paquete convertido únicamente para casos ficticios, sin consultas a historias clínicas ni a Supabase.`}
             </p>
           </div>
 
-          <div className="flex items-center gap-2 text-xs font-mono tabular-nums text-[#9CA3AF] bg-[#131B2E] border border-[#1F2937] rounded-lg px-3.5 py-2 shrink-0">
-            <Database className="w-4 h-4 text-[#3B82F6]" aria-hidden="true" />
-            <span>Historial Colab: CSV (714 filas)</span>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {expedienteActivo && onVolverExpediente && (
+              <button
+                id="ai-lab-back-expedient-btn"
+                type="button"
+                onClick={onVolverExpediente}
+                className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-[#131B2E] hover:bg-[#1F2937] border border-[#22D3EE]/40 text-xs font-semibold text-[#F3F4F6] transition"
+              >
+                <ArrowLeft className="w-4 h-4 text-[#22D3EE]" aria-hidden="true" />
+                Volver al expediente
+              </button>
+            )}
+            <div className="flex items-center gap-2 text-xs font-mono tabular-nums text-[#9CA3AF] bg-[#131B2E] border border-[#1F2937] rounded-lg px-3.5 py-2">
+              <Database className="w-4 h-4 text-[#3B82F6]" aria-hidden="true" />
+              <span>Historial Colab: CSV (714 filas)</span>
+            </div>
           </div>
         </section>
+
+        {/* Panel de contexto de expediente autenticado (nunca visible en modoPublico) */}
+        {expedienteActivo && (
+          <section
+            id="ai-lab-expedient-panel"
+            aria-label="Contexto del expediente para revisión IA"
+            className="bg-[#131B2E] border border-[#22D3EE]/40 rounded-xl p-5 sm:p-6 space-y-4 shadow-xl"
+          >
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-[#1F2937] pb-4">
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  {expedienteActivo.es_demo_ficticio && (
+                    <span className="px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider bg-cyan-500/15 border border-cyan-500/35 text-cyan-300">
+                      Caso Ficticio Demo (Sin Supabase)
+                    </span>
+                  )}
+                  <span className="font-mono text-sm font-bold text-[#22D3EE]">
+                    Expediente {expedienteActivo.id_registro}
+                  </span>
+                  <span
+                    className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-semibold border ${
+                      CONFIG_ESTADO_IA[expedienteActivo.estado_ia].badgeClass
+                    }`}
+                  >
+                    Estado IA: {CONFIG_ESTADO_IA[expedienteActivo.estado_ia].etiqueta}
+                  </span>
+                  <span className="text-[11px] text-[#9CA3AF]">
+                    Trámite:{' '}
+                    <strong className="text-[#F3F4F6]">
+                      {STATUS_CONFIGS[expedienteActivo.estado_actual]?.nombre ||
+                        expedienteActivo.estado_actual}
+                    </strong>
+                  </span>
+                </div>
+                <p className="text-xs text-[#9CA3AF]">
+                  Contexto desidentificado en memoria. Solo se analizan localmente las 4 categorías relevantes (Historia Clínica, Resultados de Laboratorio, Fórmula Médica y Politerapia/Monoterapia).
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {onAnalizarDocumentosExpediente && (
+                  <button
+                    id="ai-lab-reanalyze-expedient-btn"
+                    type="button"
+                    disabled={analizandoDocumentos}
+                    onClick={() => void onAnalizarDocumentosExpediente()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0B1120] hover:bg-[#1F2937] disabled:opacity-50 border border-[#22D3EE]/40 text-xs font-semibold text-[#22D3EE] transition"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${analizandoDocumentos ? 'animate-spin' : ''}`}
+                      aria-hidden="true"
+                    />
+                    {analizandoDocumentos ? 'Analizando PDFs…' : 'Analizar documentos'}
+                  </button>
+                )}
+                {expedienteActivo.es_demo_ficticio && onSalirDemoFicticio && (
+                  <button
+                    type="button"
+                    onClick={onSalirDemoFicticio}
+                    className="px-3 py-2 rounded-lg border border-[#1F2937] text-xs text-[#9CA3AF] hover:text-white transition"
+                  >
+                    Salir de demo
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Lista de documentos relevantes (sin PII ni URLs) */}
+            <div className="space-y-2">
+              <span className="block text-[11px] font-semibold text-[#D1D5DB]">
+                Soportes relevantes en el expediente ({expedienteActivo.documentos_relevantes.length})
+              </span>
+              {expedienteActivo.documentos_relevantes.length === 0 ? (
+                <div className="bg-[#0B1120] border border-[#1F2937] rounded-lg p-3 text-xs text-amber-300">
+                  Este expediente no tiene PDFs en Historia Clínica, Laboratorio, Fórmula Médica ni Politerapia/Monoterapia. Adjunte soportes en Bandeja o complete manualmente las 26 variables con evidencia clínica verificada.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                  {expedienteActivo.documentos_relevantes.map((doc) => (
+                    <div
+                      key={`${doc.categoria}-${doc.id_documento}`}
+                      className="bg-[#0B1120] border border-[#1F2937] rounded-lg p-2.5 text-xs space-y-1"
+                    >
+                      <span className="block text-[10px] font-bold uppercase tracking-wider text-[#22D3EE]">
+                        {ETIQUETAS_CATEGORIA_IA[doc.categoria]}
+                      </span>
+                      <span
+                        className="block font-mono text-[11px] text-[#F3F4F6] truncate"
+                        title={doc.nombre_archivo}
+                      >
+                        {doc.nombre_archivo}
+                      </span>
+                      <span className="block text-[10px] text-[#9CA3AF] font-mono">
+                        {doc.fecha_carga} · {doc.tamano}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Avisos de estado de extracción / OCR / conflictos / invalidación */}
+            {expedienteActivo.invalidado_por_documentos && (
+              <div className="bg-amber-950/35 border border-amber-500/40 rounded-lg px-4 py-3 text-xs text-amber-200 flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>
+                  Los documentos relevantes cambiaron desde la última evaluación guardada; se invalidó el puntaje y la confirmación anterior. Revise las 26 variables y confirme nuevamente antes de puntuar.
+                </span>
+              </div>
+            )}
+
+            {extraccionActiva && extraccionActiva.documentosSinTexto.length > 0 && (
+              <div
+                role="alert"
+                className="bg-rose-950/35 border border-rose-500/40 rounded-lg px-4 py-3 text-xs text-rose-200 flex items-start gap-2"
+              >
+                <XCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" aria-hidden="true" />
+                <div>
+                  <p className="font-bold">Se requiere OCR en documento(s) sin texto seleccionable:</p>
+                  <p className="font-mono text-[11px]">
+                    {extraccionActiva.documentosSinTexto.join(', ')}
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {extraccionActiva && extraccionActiva.documentosConError.length > 0 && (
+              <div
+                role="alert"
+                className="bg-red-950/35 border border-red-500/40 rounded-lg px-4 py-3 text-xs text-red-200 space-y-1"
+              >
+                <p className="font-bold">Error de lectura en documento(s) PDF:</p>
+                {extraccionActiva.documentosConError.map((errDoc, i) => (
+                  <p key={i} className="font-mono text-[11px]">
+                    {errDoc.nombre_archivo}: {errDoc.error}
+                  </p>
+                ))}
+              </div>
+            )}
+
+            {Object.keys(conflictosActivos).length > 0 && (
+              <div
+                role="alert"
+                className="bg-red-950/35 border border-red-500/40 rounded-lg px-4 py-3 text-xs text-red-200"
+              >
+                <strong>Conflictos detectados entre documentos o páginas ({Object.keys(conflictosActivos).length}):</strong>{' '}
+                revise cada campo marcado en rojo abajo y seleccione o ingrese el valor verificado para resolver el conflicto antes de puntuar.
+              </div>
+            )}
+
+            {Object.keys(candidatosActivos).length > 0 && (
+              <div className="bg-amber-950/30 border border-amber-500/35 rounded-lg px-4 py-2.5 text-xs text-amber-200">
+                <strong>Candidatos por etiqueta directa ({Object.keys(candidatosActivos).length}):</strong>{' '}
+                Edad, ECOG y/o LDH fueron sugeridos solo como candidatos para revisar; no se asumen unidades ni ciclo clínico automáticamente.
+              </div>
+            )}
+          </section>
+        )}
 
         {/* Subtítulo explícito de separación histórica */}
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#9CA3AF]">
@@ -1267,7 +1914,8 @@ export default function LaboratorioIAView({
             </div>
           )}
 
-          {/* Bloque visible al principio del módulo del motor: Demostración desde PDF ficticio */}
+          {/* Bloque visible al principio del módulo del motor: Demostración desde PDF ficticio (oculto cuando se revisa un expediente real) */}
+          {!expedienteActivo && (
           <div
             id="ai-lab-pdf-demo-section"
             aria-label="Demostración desde PDF ficticio"
@@ -1542,42 +2190,68 @@ export default function LaboratorioIAView({
               </div>
             )}
           </div>
+          )}
 
-          {/* Formulario de 26 campos para casos ficticios */}
-          <form onSubmit={manejarCalcularPuntaje} className="space-y-5">
+          {/* Formulario de 26 campos (revisión QF de expediente o casos ficticios) */}
+          <form
+            onSubmit={(e) => {
+              if (expedienteActivo) {
+                e.preventDefault();
+                void manejarConfirmarYGuardarExpediente();
+              } else {
+                manejarCalcularPuntaje(e);
+              }
+            }}
+            className="space-y-5"
+          >
             <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-[#0B1120] border border-[#1F2937] rounded-lg px-4 py-3 text-xs text-[#9CA3AF]">
               <span>
-                <strong className="text-[#D1D5DB]">Uso exclusivo con casos ficticios:</strong>{' '}
-                campos definidos exactamente según{' '}
-                <code className="font-mono text-[#D1D5DB]">input_columns</code> (26 variables). Los
-                campos vacíos se envían como <code className="font-mono text-[#22D3EE]">null</code>{' '}
-                sin sustituirse por <code className="font-mono text-[#D1D5DB]">0</code>.
+                {expedienteActivo ? (
+                  <>
+                    <strong className="text-[#D1D5DB]">
+                      Revisión de expediente ({expedienteActivo.id_registro}):
+                    </strong>{' '}
+                    las 26 variables deben quedar completas (sin sustituir faltantes por 0 ni "no") y
+                    validadas junto con el alcance por QF/Administrador antes de puntuar.
+                  </>
+                ) : (
+                  <>
+                    <strong className="text-[#D1D5DB]">Uso exclusivo con casos ficticios:</strong>{' '}
+                    campos definidos exactamente según{' '}
+                    <code className="font-mono text-[#D1D5DB]">input_columns</code> (26 variables).
+                    Los campos vacíos se envían como{' '}
+                    <code className="font-mono text-[#22D3EE]">null</code> sin sustituirse por{' '}
+                    <code className="font-mono text-[#D1D5DB]">0</code>.
+                  </>
+                )}
               </span>
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
-                <button
-                  id="ai-lab-load-test-case-btn"
-                  type="button"
-                  onClick={cargarCasoPruebaTecnica}
-                  disabled={!formularioHabilitado}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#131B2E] hover:bg-[#1F2937] disabled:opacity-40 disabled:cursor-not-allowed border border-[#22D3EE]/35 text-xs font-semibold text-[#22D3EE] transition whitespace-nowrap"
-                >
-                  <FlaskConical className="w-3.5 h-3.5" aria-hidden="true" />
-                  Cargar caso de prueba técnica
-                </button>
-                <button
-                  id="ai-lab-reset-btn"
-                  type="button"
-                  onClick={limpiarCamposANull}
-                  disabled={!formularioHabilitado}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#131B2E] hover:bg-[#1F2937] disabled:opacity-40 disabled:cursor-not-allowed border border-[#1F2937] text-xs font-semibold text-[#D1D5DB] transition whitespace-nowrap"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
-                  Limpiar campos (null)
-                </button>
-              </div>
+              {!expedienteActivo && (
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    id="ai-lab-load-test-case-btn"
+                    type="button"
+                    onClick={cargarCasoPruebaTecnica}
+                    disabled={!formularioHabilitado}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#131B2E] hover:bg-[#1F2937] disabled:opacity-40 disabled:cursor-not-allowed border border-[#22D3EE]/35 text-xs font-semibold text-[#22D3EE] transition whitespace-nowrap"
+                  >
+                    <FlaskConical className="w-3.5 h-3.5" aria-hidden="true" />
+                    Cargar caso de prueba técnica
+                  </button>
+                  <button
+                    id="ai-lab-reset-btn"
+                    type="button"
+                    onClick={limpiarCamposANull}
+                    disabled={!formularioHabilitado}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#131B2E] hover:bg-[#1F2937] disabled:opacity-40 disabled:cursor-not-allowed border border-[#1F2937] text-xs font-semibold text-[#D1D5DB] transition whitespace-nowrap"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                    Limpiar campos (null)
+                  </button>
+                </div>
+              )}
             </div>
 
-            {casoPruebaTecnicaActivo && formularioHabilitado && (
+            {!expedienteActivo && casoPruebaTecnicaActivo && formularioHabilitado && (
               <div
                 id="ai-lab-test-case-banner"
                 role="status"
@@ -1595,21 +2269,50 @@ export default function LaboratorioIAView({
               </div>
             )}
 
+            {expedienteActivo && !puedeEvaluarQF && (
+              <div
+                role="status"
+                className="bg-amber-950/30 border border-amber-500/35 rounded-lg px-4 py-3 text-xs text-amber-200 flex items-start gap-2"
+              >
+                <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>
+                  <strong>Solo lectura ({currentUserRole}):</strong> puede revisar el estado de extracción documental, pero únicamente <strong>Químico Farmacéutico</strong> o <strong>Administrador</strong> pueden confirmar alcance, calcular y guardar evaluaciones IA.
+                </span>
+              </div>
+            )}
+
             {!formularioHabilitado ? (
               <div className="bg-[#0B1120]/70 border border-[#1F2937] rounded-xl p-6 text-center text-xs text-[#9CA3AF]">
                 El formulario de 26 campos permanece deshabilitado mientras no se aprueben las 101
                 pruebas de <code className="font-mono text-[#D1D5DB]">verificarPaquete</code>.
               </div>
             ) : (
-              <fieldset disabled={!formularioHabilitado} className="space-y-5">
+              <fieldset
+                disabled={!formularioHabilitado || (expedienteActivo !== null && !puedeEvaluarQF)}
+                className="space-y-5"
+              >
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
                   {camposFormulario.map((campo) => {
                     const inputId = `ai-lab-field-${campo.orden}`;
+                    const proc = procedenciaCampos[campo.nombre];
+                    const conflicto = conflictosActivos[campo.nombre];
+                    const candidato = candidatosActivos[campo.nombre];
+                    const vacio = campo.esCategorico
+                      ? (indicesCategoricos[campo.nombre] ?? '') === ''
+                      : (borradoresNumericos[campo.nombre] ?? '').trim() === '';
 
                     return (
                       <div
                         key={campo.nombre}
-                        className="bg-[#0B1120] border border-[#1F2937] rounded-xl p-3.5 space-y-2"
+                        className={`bg-[#0B1120] border rounded-xl p-3.5 space-y-2 ${
+                          conflicto
+                            ? 'border-red-500/50'
+                            : candidato
+                              ? 'border-amber-500/45'
+                              : expedienteActivo && vacio
+                                ? 'border-orange-500/35'
+                                : 'border-[#1F2937]'
+                        }`}
                       >
                         <div className="flex items-start justify-between gap-2">
                           <label
@@ -1629,7 +2332,7 @@ export default function LaboratorioIAView({
                             value={indicesCategoricos[campo.nombre] ?? ''}
                             onChange={(e) => {
                               const valor = e.target.value;
-                              marcarCampoModificado();
+                              marcarCampoModificado(campo.nombre);
                               setIndicesCategoricos((prev) => ({
                                 ...prev,
                                 [campo.nombre]: valor,
@@ -1653,7 +2356,7 @@ export default function LaboratorioIAView({
                             value={borradoresNumericos[campo.nombre] ?? ''}
                             onChange={(e) => {
                               const valor = e.target.value;
-                              marcarCampoModificado();
+                              marcarCampoModificado(campo.nombre);
                               setBorradoresNumericos((prev) => ({
                                 ...prev,
                                 [campo.nombre]: valor,
@@ -1661,6 +2364,57 @@ export default function LaboratorioIAView({
                             }}
                             className="w-full rounded-lg bg-[#131B2E] border border-[#1F2937] focus:border-[#22D3EE] focus:outline-none px-3 py-2 text-xs text-[#F3F4F6] font-mono tabular-nums placeholder:text-[#6B7280]"
                           />
+                        )}
+
+                        {expedienteActivo && (
+                          <div className="space-y-1 text-[10px]">
+                            {conflicto ? (
+                              <div className="space-y-1 bg-red-950/30 border border-red-500/35 rounded p-2 text-red-200">
+                                <span className="block font-bold">
+                                  Conflicto detectado ({conflicto.fuentes?.length ?? 0} fuentes):
+                                </span>
+                                {conflicto.fuentes?.map((ft, idxF) => (
+                                  <div
+                                    key={idxF}
+                                    className="flex items-center justify-between gap-1.5 border-t border-red-500/20 pt-1"
+                                  >
+                                    <span className="font-mono truncate">
+                                      {JSON.stringify(ft.valor)} · {ft.nombre_archivo} (pág. {ft.pagina})
+                                    </span>
+                                    {puedeEvaluarQF && ft.valor !== null && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          aplicarValorConflicto(campo.nombre, ft.valor, ft)
+                                        }
+                                        className="px-1.5 py-0.5 rounded bg-red-500/25 hover:bg-red-500/40 text-white font-semibold shrink-0"
+                                      >
+                                        Usar
+                                      </button>
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
+                            ) : candidato ? (
+                              <p className="text-amber-300 leading-snug">
+                                Candidato a revisar ({candidato.fuentes?.[0]?.nombre_archivo} · pág.{' '}
+                                {candidato.pagina}): verifique unidad y ciclo.
+                              </p>
+                            ) : proc ? (
+                              <p className="text-[#9CA3AF] truncate" title={proc.nombre_archivo}>
+                                Fuente:{' '}
+                                {proc.categoria === 'manual'
+                                  ? 'Edición QF'
+                                  : proc.categoria === 'revision_previa'
+                                    ? 'Revisión guardada'
+                                    : ETIQUETAS_CATEGORIA_IA[proc.categoria]}{' '}
+                                · {proc.nombre_archivo}
+                                {proc.pagina ? ` (pág. ${proc.pagina})` : ''}
+                              </p>
+                            ) : (
+                              <p className="text-[#6B7280]">Sin dato extraído (null)</p>
+                            )}
+                          </div>
                         )}
                       </div>
                     );
@@ -1677,28 +2431,252 @@ export default function LaboratorioIAView({
                   </div>
                 )}
 
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
-                  <p className="text-xs text-[#9CA3AF]">
-                    {todasLas26VariablesVacias
-                      ? 'Las 26 variables están vacías (null): revise un PDF, cargue la prueba técnica o ingrese al menos un campo antes de calcular.'
-                      : 'Al calcular, se ejecuta únicamente puntuar sobre los valores revisados en su navegador sin guardar documentos ni consultar pacientes.'}
-                  </p>
-                  <button
-                    id="ai-lab-score-btn"
-                    type="submit"
-                    disabled={todasLas26VariablesVacias}
-                    className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-[#22D3EE] hover:bg-[#06B6D4] disabled:opacity-40 disabled:cursor-not-allowed text-[#0B1120] font-bold text-xs sm:text-sm transition whitespace-nowrap shrink-0"
-                  >
-                    <Calculator className="w-4 h-4" aria-hidden="true" />
-                    Calcular puntaje experimental
-                  </button>
-                </div>
+                {expedienteActivo ? (
+                  <div className="bg-[#0B1120] border border-[#22D3EE]/35 rounded-xl p-4 sm:p-5 space-y-4">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-[#1F2937] pb-3">
+                      <div>
+                        <h4 className="text-sm font-bold text-[#F3F4F6]">
+                          Confirmación obligatoria de alcance y datos (QF / Administrador)
+                        </h4>
+                        <p className="text-xs text-[#9CA3AF]">
+                          Completitud: <strong className="font-mono text-[#22D3EE]">{26 - faltantesEnFormularioCount}/26</strong> variables · Conflictos sin resolver: <strong className="font-mono">{Object.keys(conflictosActivos).length}</strong>
+                        </p>
+                      </div>
+                      <span className="text-[11px] font-mono text-amber-300">
+                        Umbral experimental ref.: {paqueteModelo.historical_threshold ?? UMBRAL_EXPERIMENTAL_DEFAULT}
+                      </span>
+                    </div>
+
+                    {/* 4 preguntas explícitas de alcance */}
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                      {(
+                        [
+                          {
+                            key: 'es_dlbcl',
+                            label: '1. ¿Diagnóstico confirmado de DLBCL?',
+                          },
+                          {
+                            key: 'esquema_r_chop',
+                            label: '2. ¿Esquema de quimioterapia R-CHOP?',
+                          },
+                          {
+                            key: 'prediccion_ciclo_4',
+                            label: '3. ¿Objetivo: predicción de neutropenia ciclo 4?',
+                          },
+                          {
+                            key: 'predictores_previos_ciclo1',
+                            label: '4. ¿Predictores previos / del ciclo 1 (sin fuga temporal)?',
+                          },
+                        ] as const
+                      ).map((preg) => {
+                        const val = alcanceQF[preg.key];
+                        return (
+                          <div
+                            key={preg.key}
+                            className="bg-[#131B2E] border border-[#1F2937] rounded-lg p-3 flex items-center justify-between gap-2"
+                          >
+                            <span className="text-[#D1D5DB] font-medium">{preg.label}</span>
+                            <div className="inline-flex rounded-md border border-[#1F2937] overflow-hidden shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setAlcanceQF((prev) => ({ ...prev, [preg.key]: true }));
+                                  setResultadoExpedienteLocal(null);
+                                  setMensajeGuardadoIA(null);
+                                }}
+                                className={`px-2.5 py-1 text-[11px] font-bold transition ${
+                                  val === true
+                                    ? 'bg-emerald-600 text-white'
+                                    : 'bg-[#0B1120] text-[#9CA3AF] hover:text-white'
+                                }`}
+                              >
+                                Sí
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setAlcanceQF((prev) => ({ ...prev, [preg.key]: false }));
+                                  setResultadoExpedienteLocal(null);
+                                  setMensajeGuardadoIA(null);
+                                }}
+                                className={`px-2.5 py-1 text-[11px] font-bold transition ${
+                                  val === false
+                                    ? 'bg-red-600 text-white'
+                                    : 'bg-[#0B1120] text-[#9CA3AF] hover:text-white'
+                                }`}
+                              >
+                                No
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {alcanceTieneRechazo(alcanceQF) && (
+                      <div
+                        id="ai-lab-out-of-scope-alert"
+                        role="alert"
+                        className="bg-violet-950/35 border border-violet-500/45 rounded-lg p-3.5 text-xs text-violet-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                      >
+                        <div>
+                          <p className="font-bold text-violet-300">
+                            Fuera de alcance del modelo (puntuar bloqueado)
+                          </p>
+                          <p>
+                            Este modelo aplica exclusivamente a DLBCL en esquema R-CHOP (ciclo 4 con predictores previos/ciclo 1). Jamás se puntúa otro cáncer o esquema.
+                          </p>
+                        </div>
+                        {puedeEvaluarQF && (
+                          <button
+                            id="ai-lab-save-out-of-scope-btn"
+                            type="button"
+                            disabled={guardandoEvaluacionIA}
+                            onClick={() => void manejarGuardarFueraDeAlcance()}
+                            className="px-3.5 py-2 rounded-lg bg-violet-600 hover:bg-violet-500 disabled:opacity-50 text-white font-bold text-xs whitespace-nowrap shrink-0"
+                          >
+                            Guardar como Fuera de alcance
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    <label className="flex items-start gap-2.5 text-xs text-[#D1D5DB] cursor-pointer">
+                      <input
+                        id="ai-lab-qf-confirm-checkbox"
+                        type="checkbox"
+                        checked={confirmacionDatosQF}
+                        onChange={(e) => {
+                          setConfirmacionDatosQF(e.target.checked);
+                          setResultadoExpedienteLocal(null);
+                          setMensajeGuardadoIA(null);
+                        }}
+                        className="mt-0.5 rounded border-[#374151] bg-[#131B2E] text-[#22D3EE]"
+                      />
+                      <span>
+                        Confirmo explícitamente que revisé los documentos PDF del expediente, sus procedencias y posibles candidatos (Edad/ECOG/LDH), y que las 26 variables ingresadas corresponden al caso sin sustituir faltantes por 0 ni "no".
+                      </span>
+                    </label>
+
+                    {errorGuardadoIA && (
+                      <div
+                        id="ai-lab-qf-save-error"
+                        role="alert"
+                        className="bg-red-950/35 border border-red-500/40 rounded-lg px-4 py-3 text-xs text-red-200 flex items-center gap-2"
+                      >
+                        <XCircle className="w-4 h-4 text-red-400 shrink-0" aria-hidden="true" />
+                        <span>{errorGuardadoIA}</span>
+                      </div>
+                    )}
+
+                    {mensajeGuardadoIA && (
+                      <div
+                        id="ai-lab-qf-save-ok"
+                        role="status"
+                        className="bg-emerald-950/35 border border-emerald-500/40 rounded-lg px-4 py-3 text-xs text-emerald-200 flex items-center gap-2"
+                      >
+                        <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" aria-hidden="true" />
+                        <span>{mensajeGuardadoIA}</span>
+                      </div>
+                    )}
+
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
+                      <p className="text-xs text-[#9CA3AF]">
+                        Solo se calcula y guarda tras confirmar las 26 variables completas, 0 conflictos, 4 criterios de alcance en Sí y confirmación QF. No recomienda tratamientos ni aprueba fórmulas automáticamente.
+                      </p>
+                      <button
+                        id="ai-lab-qf-confirm-score-btn"
+                        type="submit"
+                        disabled={
+                          !puedeEvaluarQF ||
+                          guardandoEvaluacionIA ||
+                          faltantesEnFormularioCount > 0 ||
+                          Object.keys(conflictosActivos).length > 0 ||
+                          !alcanceEstaConfirmado(alcanceQF) ||
+                          !confirmacionDatosQF ||
+                          Boolean(extraccionActiva && extraccionActiva.documentosSinTexto.length > 0) ||
+                          Boolean(extraccionActiva && extraccionActiva.documentosConError.length > 0)
+                        }
+                        className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-[#22D3EE] hover:bg-[#06B6D4] disabled:opacity-40 disabled:cursor-not-allowed text-[#0B1120] font-bold text-xs sm:text-sm transition whitespace-nowrap shrink-0"
+                      >
+                        {guardandoEvaluacionIA ? (
+                          <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                        ) : (
+                          <Calculator className="w-4 h-4" aria-hidden="true" />
+                        )}
+                        {guardandoEvaluacionIA
+                          ? 'Guardando evaluación IA…'
+                          : 'Confirmar, calcular y guardar evaluación IA'}
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
+                    <p className="text-xs text-[#9CA3AF]">
+                      {todasLas26VariablesVacias
+                        ? 'Las 26 variables están vacías (null): revise un PDF, cargue la prueba técnica o ingrese al menos un campo antes de calcular.'
+                        : 'Al calcular, se ejecuta únicamente puntuar sobre los valores revisados en su navegador sin guardar documentos ni consultar pacientes.'}
+                    </p>
+                    <button
+                      id="ai-lab-score-btn"
+                      type="submit"
+                      disabled={todasLas26VariablesVacias}
+                      className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-[#22D3EE] hover:bg-[#06B6D4] disabled:opacity-40 disabled:cursor-not-allowed text-[#0B1120] font-bold text-xs sm:text-sm transition whitespace-nowrap shrink-0"
+                    >
+                      <Calculator className="w-4 h-4" aria-hidden="true" />
+                      Calcular puntaje experimental
+                    </button>
+                  </div>
+                )}
               </fieldset>
             )}
           </form>
 
-          {/* Resultado del cálculo experimental */}
-          {resultadoExperimental && (
+          {/* Resultado de evaluación QF confirmada en modo expediente */}
+          {expedienteActivo && resultadoExpedienteLocal && (
+            <div
+              id="ai-lab-expedient-score-result"
+              aria-live="polite"
+              className={`bg-[#0B1120] border rounded-xl p-5 space-y-3 ${
+                resultadoExpedienteLocal.senalPositiva
+                  ? 'border-red-500/50'
+                  : 'border-[#22D3EE]/40'
+              }`}
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="space-y-1">
+                  <p className="text-xs font-semibold text-[#22D3EE]">
+                    Puntaje experimental no calibrado
+                  </p>
+                  <p className="text-3xl sm:text-4xl font-bold font-mono tabular-nums text-[#F3F4F6]">
+                    {resultadoExpedienteLocal.puntaje.toFixed(6)}
+                  </p>
+                  <p className="text-[11px] font-mono tabular-nums text-[#9CA3AF]">
+                    Umbral histórico experimental de referencia: {resultadoExpedienteLocal.umbral} · Uso clínico: deshabilitado
+                  </p>
+                </div>
+
+                <div
+                  className={`rounded-lg p-3.5 max-w-md border space-y-1 ${
+                    resultadoExpedienteLocal.senalPositiva
+                      ? 'bg-red-950/35 border-red-500/45 text-red-200'
+                      : 'bg-[#131B2E] border-cyan-500/35 text-cyan-200'
+                  }`}
+                >
+                  <div className="flex items-center gap-2 text-xs font-bold">
+                    <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    <span>{resultadoExpedienteLocal.resultadoTexto}</span>
+                  </div>
+                  <p className="text-xs text-[#D1D5DB] leading-relaxed">
+                    Puntaje experimental no calibrado: no representa porcentaje de riesgo, no recomienda tratamientos y no aprueba ni rechaza automáticamente la fórmula médica.
+                  </p>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Resultado del cálculo experimental (modo ficticio / público) */}
+          {!expedienteActivo && resultadoExperimental && (
             <div
               id="ai-lab-score-result"
               aria-live="polite"

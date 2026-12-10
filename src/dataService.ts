@@ -1,6 +1,22 @@
 import { supabase } from './supabaseClient';
-import { RegistroError, Usuario, ProgramacionCita, VolumenFormulas, AuditLog, ProtocoloOncologico, DocumentoAdjunto } from './types';
+import {
+  RegistroError,
+  Usuario,
+  ProgramacionCita,
+  VolumenFormulas,
+  AuditLog,
+  ProtocoloOncologico,
+  DocumentoAdjunto,
+  StateHistoryItem,
+  ErrorStatus,
+} from './types';
+import {
+  obtenerUltimoEventoIA,
+  obtenerEstadoIA,
+} from './lib/iaEvaluacionUtils';
 import { fechaLocalISO } from './utils';
+
+export { obtenerUltimoEventoIA, obtenerEstadoIA };
 
 // ============ NOTIFICACIÓN DE ERRORES DE SINCRONIZACIÓN ============
 
@@ -104,6 +120,200 @@ export async function existeRegistro(id: string): Promise<boolean> {
     .maybeSingle();
   if (error) return false;
   return data !== null;
+}
+
+// ============ AUDITORÍA Y EVENTOS IA (APPEND CON CAS) ============
+
+export interface RegistroHistorialStore {
+  leerHistorial(idRegistro: string): Promise<{
+    data: {
+      id_registro: string;
+      estado_actual: ErrorStatus;
+      historial_estados: StateHistoryItem[] | null;
+    } | null;
+    error?: { message: string } | null;
+  }>;
+  actualizarHistorialSiCoincide(
+    idRegistro: string,
+    historialEsperado: StateHistoryItem[] | null,
+    historialNuevo: StateHistoryItem[]
+  ): Promise<{
+    data: Array<{
+      id_registro: string;
+      estado_actual: ErrorStatus;
+      historial_estados: StateHistoryItem[];
+    }> | null;
+    error?: { message: string } | null;
+  }>;
+}
+
+export interface AppendEventoIAResult {
+  ok: boolean;
+  mensaje?: string;
+  estadoActualServidor?: ErrorStatus;
+  historialActualizado?: StateHistoryItem[];
+  eventoGuardado?: StateHistoryItem;
+  intentos?: number;
+}
+
+const supabaseHistorialStore: RegistroHistorialStore = {
+  async leerHistorial(idRegistro) {
+    const { data, error } = await supabase
+      .from('registros_error')
+      .select('id_registro, estado_actual, historial_estados')
+      .eq('id_registro', idRegistro)
+      .maybeSingle();
+    return {
+      data: data as {
+        id_registro: string;
+        estado_actual: ErrorStatus;
+        historial_estados: StateHistoryItem[] | null;
+      } | null,
+      error: error ? { message: error.message } : null,
+    };
+  },
+  async actualizarHistorialSiCoincide(idRegistro, historialEsperado, historialNuevo) {
+    let query = supabase
+      .from('registros_error')
+      .update({ historial_estados: historialNuevo })
+      .eq('id_registro', idRegistro);
+
+    if (historialEsperado === null) {
+      query = query.is('historial_estados', null);
+    } else {
+      query = query.eq('historial_estados', JSON.stringify(historialEsperado));
+    }
+
+    const { data, error } = await query.select('id_registro, estado_actual, historial_estados');
+    return {
+      data: data as Array<{
+        id_registro: string;
+        estado_actual: ErrorStatus;
+        historial_estados: StateHistoryItem[];
+      }> | null,
+      error: error ? { message: error.message } : null,
+    };
+  },
+};
+
+function esMismoEventoIA(a: StateHistoryItem | null, b: StateHistoryItem): boolean {
+  if (!a || a.tipo_evento !== 'evaluacion_ia' || b.tipo_evento !== 'evaluacion_ia') return false;
+  const ea = a.evaluacion_ia;
+  const eb = b.evaluacion_ia;
+  if (!ea || !eb) return false;
+  return (
+    ea.estado_ia === eb.estado_ia &&
+    ea.origen === eb.origen &&
+    ea.documentos_fingerprint === eb.documentos_fingerprint &&
+    (ea.modelo_hash ?? '') === (eb.modelo_hash ?? '') &&
+    Object.is(ea.puntaje ?? null, eb.puntaje ?? null) &&
+    (ea.resumen_motivo ?? '') === (eb.resumen_motivo ?? '')
+  );
+}
+
+/**
+ * Añade un evento de auditoría IA al arreglo `historial_estados` sin alterar
+ * documentos, `observaciones` ni `estado_actual`.
+ *
+ * Lee el historial vigente, estampa el `estado_actual` real del servidor,
+ * actualiza ÚNICAMENTE `historial_estados` comparando contra el historial leído
+ * (CAS optimista con reintentos para no perder eventos concurrentes) y verifica
+ * la respuesta del servidor antes de confirmar el guardado.
+ * No dispara ningún análisis automático posterior.
+ */
+export async function appendEventoIA(
+  idRegistro: string,
+  nuevoEvento: StateHistoryItem,
+  store: RegistroHistorialStore = supabaseHistorialStore,
+  maxIntentos = 5
+): Promise<AppendEventoIAResult> {
+  if (!nuevoEvento.evaluacion_ia || nuevoEvento.tipo_evento !== 'evaluacion_ia') {
+    return {
+      ok: false,
+      mensaje: 'El evento debe incluir tipo_evento="evaluacion_ia" y metadatos evaluacion_ia.',
+    };
+  }
+
+  for (let intento = 1; intento <= maxIntentos; intento++) {
+    const lectura = await store.leerHistorial(idRegistro);
+    if (lectura.error) {
+      return {
+        ok: false,
+        mensaje: `No se pudo leer el historial vigente en el servidor: ${lectura.error.message}`,
+        intentos: intento,
+      };
+    }
+
+    if (!lectura.data) {
+      return {
+        ok: false,
+        mensaje: `El registro ${idRegistro} no existe en la base de datos del servidor.`,
+        intentos: intento,
+      };
+    }
+
+    const historialVigente = Array.isArray(lectura.data.historial_estados)
+      ? lectura.data.historial_estados
+      : [];
+    const estadoRealServidor = lectura.data.estado_actual;
+
+    const eventoNormalizado: StateHistoryItem = {
+      ...nuevoEvento,
+      estado: estadoRealServidor,
+      tipo_evento: 'evaluacion_ia',
+    };
+
+    // Idempotencia ante reintentos o eventos idénticos consecutivos
+    const ultimoIA = obtenerUltimoEventoIA(historialVigente);
+    if (esMismoEventoIA(ultimoIA, eventoNormalizado)) {
+      return {
+        ok: true,
+        estadoActualServidor: estadoRealServidor,
+        historialActualizado: historialVigente,
+        eventoGuardado: ultimoIA ?? eventoNormalizado,
+        intentos: intento,
+      };
+    }
+
+    const siguienteHistorial = [...historialVigente, eventoNormalizado];
+    const esperadoParaCas =
+      lectura.data.historial_estados === null ? null : historialVigente;
+
+    const actualizacion = await store.actualizarHistorialSiCoincide(
+      idRegistro,
+      esperadoParaCas,
+      siguienteHistorial
+    );
+
+    if (actualizacion.error) {
+      return {
+        ok: false,
+        mensaje: `Error al guardar evaluación IA en historial_estados: ${actualizacion.error.message}`,
+        intentos: intento,
+      };
+    }
+
+    if (actualizacion.data && actualizacion.data.length > 0) {
+      const filaConfirmada = actualizacion.data[0];
+      return {
+        ok: true,
+        estadoActualServidor: filaConfirmada.estado_actual,
+        historialActualizado: Array.isArray(filaConfirmada.historial_estados)
+          ? filaConfirmada.historial_estados
+          : siguienteHistorial,
+        eventoGuardado: eventoNormalizado,
+        intentos: intento,
+      };
+    }
+    // 0 filas afectadas: hubo actualización concurrente entre SELECT y UPDATE; reintentar.
+  }
+
+  return {
+    ok: false,
+    mensaje:
+      'No se pudo guardar la evaluación IA por actualizaciones concurrentes en el historial. Intente nuevamente.',
+    intentos: maxIntentos,
+  };
 }
 
 // ============ RESERVA DE ID (ANTICOLISIÓN) ============
@@ -586,10 +796,12 @@ export async function limpiarPdfsVencidos(): Promise<void> {
   limite.setMonth(limite.getMonth() - MESES_RETENCION);
 
   for (const registro of data as (RegistroError & { creado_en?: string })[]) {
-    const hist = registro.historial_estados;
+    const transiciones = (registro.historial_estados || []).filter(
+      (h) => h.tipo_evento !== 'evaluacion_ia'
+    );
     const fechaGestion =
-      hist && hist.length > 0
-        ? hist[hist.length - 1].fecha
+      transiciones.length > 0
+        ? transiciones[transiciones.length - 1].fecha
         : registro.creado_en
         ? registro.creado_en.slice(0, 10)
         : null;
