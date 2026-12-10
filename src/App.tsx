@@ -754,6 +754,24 @@ export default function App() {
           'invalidacion_documental'
         );
         await guardarEventoEnRegistro(registro, eventoInvalidacion);
+      } else if (origen === 'analisis_manual') {
+        const eventoSinDocs = construirEventoIA(registro, currentUser.nombre_usuario, {
+          estado_ia: 'datos_insuficientes',
+          origen: 'analisis_manual',
+          documentos_fingerprint: calcularFingerprintDocumentosIA(registro),
+          puntaje: null,
+          alerta_qf: false,
+          variables_resumen: {
+            extraidas: 0,
+            faltantes: 26,
+            conflictos: 0,
+            invalidas: 0,
+            candidatos_revisar: 0,
+          },
+          resumen_motivo:
+            'El expediente no contiene PDFs en Historia Clínica, Resultados de Laboratorio, Fórmula Médica ni Politerapia/Monoterapia; faltan las 26 variables.',
+        });
+        await guardarEventoEnRegistro(registro, eventoSinDocs);
       }
       return;
     }
@@ -860,9 +878,11 @@ export default function App() {
     setAiReturnFromDetail(desdeDetalle);
     setActivePage('laboratorio_ia');
 
-    // Si aún no tenemos la extracción en memoria, cargar los PDF del expediente en solo lectura
-    // sin sobrescribir una evaluación IA ya guardada por el QF.
-    if (!extraccionesEnMemoria[registro.id_registro]) {
+    // Si aún no tenemos la extracción actualizada en memoria para los documentos vigentes,
+    // leer localmente los PDF del expediente sin sobrescribir una evaluación IA ya guardada por el QF.
+    const fpActual = calcularFingerprintDocumentosIA(registro);
+    const cacheado = extraccionesEnMemoria[registro.id_registro];
+    if (!cacheado || cacheado.documentos_fingerprint !== fpActual) {
       const docs = obtenerDocumentosRelevantesIA(registro);
       if (docs.length > 0) {
         const idReg = registro.id_registro;

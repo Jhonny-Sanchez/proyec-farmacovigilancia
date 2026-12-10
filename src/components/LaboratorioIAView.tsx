@@ -34,6 +34,7 @@ import type {
 } from '../lib/motor_neutropenia_types';
 import { extraerYParsearArchivoPdf } from '../lib/pdfNeutropeniaBrowser';
 import {
+  DATA_DICTIONARY_MENDELEY_REF,
   descargarPdfFicticioDemo,
   type FilaExtraccionVariablePdf,
   type ResultadoExtraccionMultiDoc,
@@ -495,6 +496,9 @@ export default function LaboratorioIAView({
             nombre_archivo: f0.nombre_archivo,
             pagina: f0.pagina,
             metodo: f0.origenTipo,
+            unidad_original: f0.unidadOriginal ?? null,
+            unidad_normalizada: f0.unidadNormalizada ?? null,
+            nota_conversion: f0.notaConversion ?? null,
           };
         }
         if (fila.estado === 'conflicto') {
@@ -572,18 +576,30 @@ export default function LaboratorioIAView({
     });
   }, [camposFormulario, indicesCategoricos, borradoresNumericos]);
 
-  const faltantesEnFormularioCount = useMemo(() => {
-    if (!camposFormulario.length) return 26;
-    let faltantes = 0;
+  const nombresFaltantesFormulario = useMemo(() => {
+    if (!camposFormulario.length) return [];
+    const faltantes: string[] = [];
     for (const campo of camposFormulario) {
       if (campo.esCategorico) {
-        if ((indicesCategoricos[campo.nombre] ?? '') === '') faltantes += 1;
+        if ((indicesCategoricos[campo.nombre] ?? '') === '') faltantes.push(campo.nombre);
       } else {
-        if ((borradoresNumericos[campo.nombre] ?? '').trim() === '') faltantes += 1;
+        if ((borradoresNumericos[campo.nombre] ?? '').trim() === '') faltantes.push(campo.nombre);
       }
     }
     return faltantes;
   }, [camposFormulario, indicesCategoricos, borradoresNumericos]);
+
+  const faltantesEnFormularioCount = nombresFaltantesFormulario.length || (!camposFormulario.length ? 26 : 0);
+
+  const filaExtraccionPorNombre = useMemo(() => {
+    const mapa: Record<string, FilaExtraccionVariablePdf> = {};
+    if (extraccionActiva?.filas) {
+      for (const fila of extraccionActiva.filas) {
+        mapa[fila.nombre] = fila;
+      }
+    }
+    return mapa;
+  }, [extraccionActiva]);
 
   const marcarCampoModificado = (nombreCampo?: string) => {
     setCasoPruebaTecnicaActivo(false);
@@ -928,6 +944,9 @@ export default function LaboratorioIAView({
       nombre_archivo: string;
       pagina: number | null;
       origenTipo: ProcedenciaVariableIA['metodo'];
+      unidadOriginal?: string | null;
+      unidadNormalizada?: string | null;
+      notaConversion?: string | null;
     }
   ) => {
     const campo = camposFormulario.find((c) => c.nombre === nombreCampo);
@@ -954,9 +973,18 @@ export default function LaboratorioIAView({
         nombre_archivo: fuente.nombre_archivo,
         pagina: fuente.pagina,
         metodo: fuente.origenTipo,
+        unidad_original: fuente.unidadOriginal ?? null,
+        unidad_normalizada: fuente.unidadNormalizada ?? null,
+        nota_conversion: fuente.notaConversion ?? null,
       },
     }));
     setConflictosActivos((prev) => {
+      const copia = { ...prev };
+      delete copia[nombreCampo];
+      return copia;
+    });
+    setCandidatosActivos((prev) => {
+      if (!prev[nombreCampo]) return prev;
       const copia = { ...prev };
       delete copia[nombreCampo];
       return copia;
@@ -1373,9 +1401,39 @@ export default function LaboratorioIAView({
             )}
 
             {Object.keys(candidatosActivos).length > 0 && (
-              <div className="bg-amber-950/30 border border-amber-500/35 rounded-lg px-4 py-2.5 text-xs text-amber-200">
-                <strong>Candidatos por etiqueta directa ({Object.keys(candidatosActivos).length}):</strong>{' '}
-                Edad, ECOG y/o LDH fueron sugeridos solo como candidatos para revisar; no se asumen unidades ni ciclo clínico automáticamente.
+              <div className="bg-amber-950/30 border border-amber-500/35 rounded-lg px-4 py-2.5 text-xs text-amber-200 space-y-1">
+                <div>
+                  <strong>Candidatos extraídos para revisión QF ({Object.keys(candidatosActivos).length}):</strong>{' '}
+                  se extrajeron desde narrativa clínica, tablas PDF, etiquetas directas o derivación verificable usando codificaciones y unidades documentadas en{' '}
+                  <code className="font-mono text-amber-100">{DATA_DICTIONARY_MENDELEY_REF}</code>.
+                </div>
+                <p className="text-[11px] text-amber-200/85">
+                  Cada candidato conserva documento, página, fragmento fuente y conversiones aplicadas. La referencia del diccionario documenta codificaciones de origen y no sustituye la verificación humana QF ni constituye validación clínica.
+                </p>
+              </div>
+            )}
+
+            {expedienteActivo.ultimo_evento_ia?.resumen_motivo && (
+              <div className="bg-[#0B1120] border border-[#1F2937] rounded-lg px-4 py-2.5 text-xs text-[#D1D5DB]">
+                <strong className="text-[#22D3EE]">Detalle de última lectura/evaluación:</strong>{' '}
+                <span>{expedienteActivo.ultimo_evento_ia.resumen_motivo}</span>
+              </div>
+            )}
+
+            {nombresFaltantesFormulario.length > 0 && (
+              <div
+                id="ai-lab-missing-vars-banner"
+                className="bg-orange-950/30 border border-orange-500/35 rounded-lg px-4 py-2.5 text-xs text-orange-200 space-y-1"
+              >
+                <p>
+                  <strong>
+                    Variables faltantes sin dato ({nombresFaltantesFormulario.length}/26):
+                  </strong>{' '}
+                  no se sustituyen por 0, «no» ni medianas.
+                </p>
+                <p className="font-mono text-[11px] text-orange-100/90 break-words">
+                  {nombresFaltantesFormulario.join(', ')}
+                </p>
               </div>
             )}
           </section>
@@ -1994,7 +2052,7 @@ export default function LaboratorioIAView({
                 <span className="block font-semibold font-mono tabular-nums text-[#22D3EE]">
                   {extraccionPdf
                     ? extraccionPdf.textoDetectado
-                      ? `${extraccionPdf.encontradasCount}/26 extraídas · ${extraccionPdf.faltantesCount} null`
+                      ? `${extraccionPdf.noNulasCount}/26 con valor · ${extraccionPdf.candidatosCount} para revisar · ${extraccionPdf.faltantesCount} faltantes`
                       : 'Sin texto (requiere OCR)'
                     : 'Pendiente'}
                 </span>
@@ -2141,8 +2199,17 @@ export default function LaboratorioIAView({
                             <td className="py-2 px-3 font-mono tabular-nums text-[#9CA3AF] whitespace-nowrap">
                               {fila.pagina !== null ? `Pág. ${fila.pagina}` : '—'}
                             </td>
-                            <td className="py-2 px-3 font-mono text-[11px] text-[#9CA3AF] max-w-xs break-all">
+                            <td className="py-2 px-3 font-mono text-[11px] text-[#9CA3AF] max-w-xs break-words">
                               {fila.fragmentoFuente ?? '—'}
+                              {fila.notaConversion && (
+                                <div className="text-cyan-300 mt-0.5">{fila.notaConversion}</div>
+                              )}
+                              {fila.codigoDiccionario && (
+                                <div className="text-[#9CA3AF] mt-0.5">{fila.codigoDiccionario}</div>
+                              )}
+                              {fila.motivoFaltante && (
+                                <div className="text-amber-300 mt-0.5">{fila.motivoFaltante}</div>
+                              )}
                               {fila.detalleError && (
                                 <div className="text-red-300 mt-0.5">{fila.detalleError}</div>
                               )}
@@ -2150,6 +2217,11 @@ export default function LaboratorioIAView({
                             <td className="py-2 px-3 whitespace-nowrap">
                               {fila.estado === 'extraido' && (
                                 <span className="text-emerald-300 font-semibold">Extraído</span>
+                              )}
+                              {fila.estado === 'candidato_revisar' && (
+                                <span className="text-amber-300 font-semibold">
+                                  Candidato (revisar)
+                                </span>
                               )}
                               {fila.estado === 'faltante' && (
                                 <span className="text-amber-300 font-semibold">
@@ -2378,8 +2450,12 @@ export default function LaboratorioIAView({
                                     key={idxF}
                                     className="flex items-center justify-between gap-1.5 border-t border-red-500/20 pt-1"
                                   >
-                                    <span className="font-mono truncate">
+                                    <span
+                                      className="font-mono truncate"
+                                      title={`${ft.fragmento}${ft.notaConversion ? ` · ${ft.notaConversion}` : ''}`}
+                                    >
                                       {JSON.stringify(ft.valor)} · {ft.nombre_archivo} (pág. {ft.pagina})
+                                      {ft.unidadOriginal ? ` [${ft.unidadOriginal}]` : ''}
                                     </span>
                                     {puedeEvaluarQF && ft.valor !== null && (
                                       <button
@@ -2396,20 +2472,59 @@ export default function LaboratorioIAView({
                                 ))}
                               </div>
                             ) : candidato ? (
-                              <p className="text-amber-300 leading-snug">
-                                Candidato a revisar ({candidato.fuentes?.[0]?.nombre_archivo} · pág.{' '}
-                                {candidato.pagina}): verifique unidad y ciclo.
-                              </p>
+                              <div className="space-y-0.5 text-amber-200/95 leading-snug bg-amber-950/20 border border-amber-500/25 rounded p-1.5">
+                                <p className="font-semibold text-amber-300">
+                                  Candidato ({candidato.origenTipo === 'candidato_tabla'
+                                    ? 'tabla PDF'
+                                    : candidato.origenTipo === 'candidato_narrativo'
+                                      ? 'narrativa'
+                                      : candidato.origenTipo === 'candidato_derivado'
+                                        ? 'derivado'
+                                        : 'etiqueta'}
+                                  ): {candidato.fuentes?.[0]?.nombre_archivo} · pág. {candidato.pagina}
+                                </p>
+                                {(candidato.unidadOriginal || candidato.unidadNormalizada) && (
+                                  <p className="font-mono text-cyan-300">
+                                    Unidad: {candidato.unidadOriginal ?? '—'} → {candidato.unidadNormalizada ?? '—'}
+                                  </p>
+                                )}
+                                {candidato.notaConversion && (
+                                  <p className="text-cyan-200/90">{candidato.notaConversion}</p>
+                                )}
+                                {candidato.codigoDiccionario && (
+                                  <p className="text-[#D1D5DB]">{candidato.codigoDiccionario}</p>
+                                )}
+                                {candidato.evidenciaContexto && (
+                                  <p className="text-amber-200/80">{candidato.evidenciaContexto}</p>
+                                )}
+                                {candidato.fragmentoFuente && (
+                                  <p
+                                    className="font-mono text-[9.5px] text-[#9CA3AF] truncate"
+                                    title={candidato.fragmentoFuente}
+                                  >
+                                    Fragmento: «{candidato.fragmentoFuente}»
+                                  </p>
+                                )}
+                              </div>
                             ) : proc ? (
-                              <p className="text-[#9CA3AF] truncate" title={proc.nombre_archivo}>
-                                Fuente:{' '}
-                                {proc.categoria === 'manual'
-                                  ? 'Edición QF'
-                                  : proc.categoria === 'revision_previa'
-                                    ? 'Revisión guardada'
-                                    : ETIQUETAS_CATEGORIA_IA[proc.categoria]}{' '}
-                                · {proc.nombre_archivo}
-                                {proc.pagina ? ` (pág. ${proc.pagina})` : ''}
+                              <div className="space-y-0.5 text-[#9CA3AF]">
+                                <p className="truncate" title={proc.nombre_archivo}>
+                                  Fuente:{' '}
+                                  {proc.categoria === 'manual'
+                                    ? 'Edición QF'
+                                    : proc.categoria === 'revision_previa'
+                                      ? 'Revisión guardada'
+                                      : ETIQUETAS_CATEGORIA_IA[proc.categoria]}{' '}
+                                  · {proc.nombre_archivo}
+                                  {proc.pagina ? ` (pág. ${proc.pagina})` : ''}
+                                </p>
+                                {proc.nota_conversion && (
+                                  <p className="text-cyan-300/90 leading-snug">{proc.nota_conversion}</p>
+                                )}
+                              </div>
+                            ) : filaExtraccionPorNombre[campo.nombre]?.motivoFaltante ? (
+                              <p className="text-amber-300/90 leading-snug">
+                                {filaExtraccionPorNombre[campo.nombre].motivoFaltante}
                               </p>
                             ) : (
                               <p className="text-[#6B7280]">Sin dato extraído (null)</p>
@@ -2446,6 +2561,40 @@ export default function LaboratorioIAView({
                         Umbral experimental ref.: {paqueteModelo.historical_threshold ?? UMBRAL_EXPERIMENTAL_DEFAULT}
                       </span>
                     </div>
+
+                    {extraccionActiva?.evidenciaAlcance &&
+                      (extraccionActiva.evidenciaAlcance.dlbcl ||
+                        extraccionActiva.evidenciaAlcance.rchop ||
+                        extraccionActiva.evidenciaAlcance.cicloObjetivo ||
+                        extraccionActiva.evidenciaAlcance.temporalidad) && (
+                        <div className="bg-[#131B2E] border border-cyan-500/30 rounded-lg px-3.5 py-2.5 text-[11px] text-[#D1D5DB] space-y-1">
+                          <p className="font-semibold text-[#22D3EE]">
+                            Evidencia textual detectada (solo informativa — no marca automáticamente los criterios):
+                          </p>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[10.5px] font-mono text-[#9CA3AF]">
+                            {extraccionActiva.evidenciaAlcance.dlbcl && (
+                              <span className="truncate" title={extraccionActiva.evidenciaAlcance.dlbcl}>
+                                DLBCL: {extraccionActiva.evidenciaAlcance.dlbcl}
+                              </span>
+                            )}
+                            {extraccionActiva.evidenciaAlcance.rchop && (
+                              <span className="truncate" title={extraccionActiva.evidenciaAlcance.rchop}>
+                                Esquema: {extraccionActiva.evidenciaAlcance.rchop}
+                              </span>
+                            )}
+                            {extraccionActiva.evidenciaAlcance.cicloObjetivo && (
+                              <span className="truncate" title={extraccionActiva.evidenciaAlcance.cicloObjetivo}>
+                                Ciclo objetivo: {extraccionActiva.evidenciaAlcance.cicloObjetivo}
+                              </span>
+                            )}
+                            {extraccionActiva.evidenciaAlcance.temporalidad && (
+                              <span className="truncate" title={extraccionActiva.evidenciaAlcance.temporalidad}>
+                                Temporalidad: {extraccionActiva.evidenciaAlcance.temporalidad}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      )}
 
                     {/* 4 preguntas explícitas de alcance */}
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
@@ -2554,7 +2703,7 @@ export default function LaboratorioIAView({
                         className="mt-0.5 rounded border-[#374151] bg-[#131B2E] text-[#22D3EE]"
                       />
                       <span>
-                        Confirmo explícitamente que revisé los documentos PDF del expediente, sus procedencias y posibles candidatos (Edad/ECOG/LDH), y que las 26 variables ingresadas corresponden al caso sin sustituir faltantes por 0 ni "no".
+                        Confirmo explícitamente que revisé los documentos PDF del expediente, sus procedencias, candidatos narrativos/tabulares/derivados y codificaciones/unidades ({DATA_DICTIONARY_MENDELEY_REF}), y que las 26 variables ingresadas corresponden al caso sin sustituir faltantes por 0 ni "no".
                       </span>
                     </label>
 

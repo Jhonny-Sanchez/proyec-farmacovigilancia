@@ -415,6 +415,7 @@ export function validarPrecondicionesEvaluacionExpediente(
 
   const pp = input.paquete.preprocessor;
   const registroNormalizado: RegistroEntradaNeutropenia = {};
+  const faltantes: string[] = [];
 
   for (const col of input.paquete.input_columns) {
     const val: ValorEntradaNeutropenia = Object.prototype.hasOwnProperty.call(input.valores, col)
@@ -422,11 +423,8 @@ export function validarPrecondicionesEvaluacionExpediente(
       : null;
 
     if (val === null || val === undefined) {
-      return {
-        ok: false,
-        tipoBloqueo: 'incompleto',
-        motivo: `Datos insuficientes: las 26 variables deben estar completas y revisadas (falta "${col}"). No se sustituyen faltantes por 0 ni "no".`,
-      };
+      faltantes.push(col);
+      continue;
     }
 
     const catIdx = pp.categorical.indexOf(col);
@@ -450,6 +448,14 @@ export function validarPrecondicionesEvaluacionExpediente(
       }
       registroNormalizado[col] = val;
     }
+  }
+
+  if (faltantes.length > 0) {
+    return {
+      ok: false,
+      tipoBloqueo: 'incompleto',
+      motivo: `Datos insuficientes: faltan ${faltantes.length} de ${input.paquete.input_columns.length} variables obligatorias (${faltantes.join(', ')}). No se sustituyen faltantes por 0 ni "no".`,
+    };
   }
 
   return { ok: true, registroNormalizado };

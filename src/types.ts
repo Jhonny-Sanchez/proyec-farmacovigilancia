@@ -64,7 +64,18 @@ export interface ProcedenciaVariableIA {
   categoria: CategoriaDocIA | 'manual' | 'revision_previa';
   nombre_archivo: string;
   pagina: number | null;
-  metodo: 'clave_exacta' | 'alias_field' | 'candidato_etiqueta' | 'edicion_qf' | 'revision_previa';
+  metodo:
+    | 'clave_exacta'
+    | 'alias_field'
+    | 'candidato_etiqueta'
+    | 'candidato_narrativo'
+    | 'candidato_tabla'
+    | 'candidato_derivado'
+    | 'edicion_qf'
+    | 'revision_previa';
+  unidad_original?: string | null;
+  unidad_normalizada?: string | null;
+  nota_conversion?: string | null;
 }
 
 export interface EvaluacionIAMetadata {

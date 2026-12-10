@@ -211,18 +211,55 @@ export async function analizarDocumentosExpediente({
       nombre_archivo: primeraFuente.nombre_archivo,
       pagina: primeraFuente.pagina,
       metodo: primeraFuente.origenTipo,
+      unidad_original: fila.unidadOriginal ?? primeraFuente.unidadOriginal ?? null,
+      unidad_normalizada: fila.unidadNormalizada ?? primeraFuente.unidadNormalizada ?? null,
+      nota_conversion: fila.notaConversion ?? primeraFuente.notaConversion ?? null,
     });
   }
+
+  const faltantesDetalle = extraccion.filas
+    .filter((f) => f.estado === 'faltante')
+    .map((f) => {
+      const razonCorta =
+        f.motivoFaltante && !f.motivoFaltante.startsWith('No documentado')
+          ? ` (${f.motivoFaltante})`
+          : '';
+      return `${f.nombre}${razonCorta}`;
+    });
+  const conflictosNombres = extraccion.filas
+    .filter((f) => f.estado === 'conflicto')
+    .map((f) => f.nombre);
+  const invalidasNombres = extraccion.filas
+    .filter((f) => f.estado === 'invalido')
+    .map((f) => f.nombre);
 
   let resumenMotivo = '';
   if (extraccion.estadoSugerido === 'error_lectura') {
     resumenMotivo = extraccion.errorGeneral || 'Error de lectura en documento PDF relevante.';
   } else if (extraccion.estadoSugerido === 'requiere_OCR') {
-    resumenMotivo = 'PDF sin texto seleccionable; requiere OCR.';
+    resumenMotivo = `PDF sin texto seleccionable (requiere OCR): ${extraccion.documentosSinTexto.join(', ')}.`;
   } else if (extraccion.estadoSugerido === 'datos_insuficientes') {
-    resumenMotivo = `Variables extraídas ${extraccion.noNulasCount}/26; faltan ${extraccion.faltantesCount} variables.`;
+    const partes: string[] = [
+      `Variables detectadas ${extraccion.noNulasCount}/26; faltan ${extraccion.faltantesCount}: ${faltantesDetalle.join(', ')}.`,
+    ];
+    if (conflictosNombres.length > 0) {
+      partes.push(`Conflictos sin resolver: ${conflictosNombres.join(', ')}.`);
+    }
+    if (invalidasNombres.length > 0) {
+      partes.push(`Valores inválidos: ${invalidasNombres.join(', ')}.`);
+    }
+    resumenMotivo = partes.join(' ');
+  } else if (conflictosNombres.length > 0 || invalidasNombres.length > 0) {
+    const partes: string[] = [];
+    if (conflictosNombres.length > 0) {
+      partes.push(`Conflictos por resolver en: ${conflictosNombres.join(', ')}.`);
+    }
+    if (invalidasNombres.length > 0) {
+      partes.push(`Valores inválidos en: ${invalidasNombres.join(', ')}.`);
+    }
+    resumenMotivo = `${partes.join(' ')} Pendiente revisión QF.`;
   } else {
-    resumenMotivo = `26/26 variables detectadas (${extraccion.candidatosCount} candidatos, ${extraccion.conflictosCount} conflictos); pendiente revisión QF.`;
+    resumenMotivo = `26/26 variables detectadas (${extraccion.candidatosCount} candidatos a confirmar, 0 conflictos); pendiente revisión QF.`;
   }
 
   return {

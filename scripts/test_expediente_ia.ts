@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { appendEventoIA, type RegistroHistorialStore } from '../src/dataService';
+import { jsPDF } from 'jspdf';
 import {
   DEMO_IA_RECORD_ID,
   MENSAJE_SENAL_POSITIVA_QF,
@@ -236,7 +237,7 @@ async function runTests() {
   assert.equal(bloqFaltaAlcance.ok, false);
   if (!bloqFaltaAlcance.ok) assert.equal(bloqFaltaAlcance.tipoBloqueo, 'falta_alcance');
 
-  const vectorIncompleto = { ...vectorPositivoCompleto, wbc_cycle1: null };
+  const vectorIncompleto = { ...vectorPositivoCompleto, wbc_cycle1: null, ldh: null };
   const bloqIncompleto = validarPrecondicionesEvaluacionExpediente({
     paqueteVerificado: true,
     paquete: pkg,
@@ -250,7 +251,11 @@ async function runTests() {
     errorLectura: false,
   });
   assert.equal(bloqIncompleto.ok, false);
-  if (!bloqIncompleto.ok) assert.equal(bloqIncompleto.tipoBloqueo, 'incompleto');
+  if (!bloqIncompleto.ok) {
+    assert.equal(bloqIncompleto.tipoBloqueo, 'incompleto');
+    assert.ok(bloqIncompleto.motivo.includes('wbc_cycle1'));
+    assert.ok(bloqIncompleto.motivo.includes('ldh'));
+  }
 
   // 4. Evaluación real con puntuar: caso negativo (< 0.5) y positivo (>= 0.5)
   const exp = crearExpedienteBase();
@@ -516,11 +521,138 @@ async function runTests() {
   assert.equal(alertasDemo[0].esDemoFicticio, true);
   assert.equal(alertasDemo[0].mensaje, MENSAJE_SENAL_POSITIVA_QF);
 
+  // 8. Flujo multi-documento con PDFs narrativo + tabla Ciclo 1 reales (jsPDF -> pdfjs-dist)
+  const docHc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+  docHc.setFont('helvetica', 'normal');
+  docHc.setFontSize(9);
+  docHc.text('Paciente: CC 999999 TEST PERSONA. Id Historia:3246277. Edad:74 a 10 m. Sexo:Masculino', 14, 18);
+  docHc.text(
+    docHc.splitTextToSize(
+      'Paciente masculino de 74 años con linfoma difuso de células B grandes, CD20 positivo. Estadio Ann Arbor IVA con compromiso de médula ósea y enfermedad ganglionar voluminosa. Ha recibido tres ciclos de R-CHOP. Consulta previa al cuarto ciclo.',
+      180
+    ),
+    14,
+    26
+  );
+  docHc.text('LDH:800 U/L. Beta-2 microglobulina:3000 microgramos/L.', 14, 48);
+  docHc.text(
+    'No presenta fiebre superior a 38 °C, sudoración nocturna ni pérdida involuntaria de peso. Sin antecedente de diabetes mellitus. ADN de EBV negativo. ECOG:2. IPI:4, categoría High risk.',
+    14,
+    56,
+    { maxWidth: 180 }
+  );
+
+  const docLab = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+  docLab.setFont('helvetica', 'normal');
+  docLab.setFontSize(9);
+  docLab.text('LABORATORIOS - PRIMER CICLO', 14, 18);
+  const filasLab: Array<[string, string, string]> = [
+    ['Hematies', '4,1', 'x10^12/L'],
+    ['Leucocitos', '2', 'x10^9/L'],
+    ['Plaquetas', '300', 'x10^9/L'],
+    ['Hemoglobina', '90', 'g/L'],
+    ['ANC nadir', '0,1', 'x10^9/L'],
+    ['Proteina C reactiva (CRP)', '45', 'mg/L'],
+    ['Albumina', '32', 'g/L'],
+    ['AST', '15', 'U/L'],
+    ['ALT', '18', 'U/L'],
+    ['Beta-2 microglobulina', '3000', 'microgramos/L'],
+  ];
+  let yLab = 26;
+  for (const [k, v, u] of filasLab) {
+    docLab.text(k, 14, yLab);
+    docLab.text(v, 85, yLab);
+    docLab.text(u, 120, yLab);
+    yLab += 6;
+  }
+  docLab.text(
+    'Durante el primer ciclo el recuento absoluto de neutrófilos fue inferior a 0,5 x10^9/L. Se documentó infección concomitante.',
+    14,
+    yLab + 6,
+    { maxWidth: 180 }
+  );
+
+  const extraerPaginas = async (bytes: Uint8Array): Promise<PaginaLineasPdf[]> => {
+    const task = pdfjsLib.getDocument({ data: bytes.slice(0), verbosity: 0 });
+    const pdf = await task.promise;
+    const pgs: PaginaLineasPdf[] = [];
+    for (let p = 1; p <= pdf.numPages; p++) {
+      const page = await pdf.getPage(p);
+      const tc = await page.getTextContent();
+      pgs.push({ pagina: p, lineas: reconstruirLineasDeItemsPdf(tc.items as ItemTextoPdfMin[]) });
+    }
+    await pdf.cleanup();
+    await task.destroy();
+    return pgs;
+  };
+
+  const paginasHcReg = await extraerPaginas(new Uint8Array(docHc.output('arraybuffer')));
+  const paginasLabReg = await extraerPaginas(new Uint8Array(docLab.output('arraybuffer')));
+
+  const extNarrativaExpediente = combinarPaginasDocumentosNeutropenia(pkg, [
+    {
+      categoria: 'historia_clinica',
+      id_documento: exp.historia_clinica[0].id_documento,
+      nombre_archivo: exp.historia_clinica[0].nombre_archivo,
+      paginas: paginasHcReg,
+    },
+    {
+      categoria: 'resultados_laboratorio',
+      id_documento: exp.resultados_laboratorio[0].id_documento,
+      nombre_archivo: exp.resultados_laboratorio[0].nombre_archivo,
+      paginas: paginasLabReg,
+    },
+  ]);
+
+  assert.equal(extNarrativaExpediente.estadoSugerido, 'pendiente_revision');
+  assert.equal(extNarrativaExpediente.noNulasCount, 26);
+  assert.equal(extNarrativaExpediente.conflictosCount, 0);
+
+  const evalNarrativa = ejecutarEvaluacionExpedienteConfirmada({
+    registro: exp,
+    usuario: 'qf_test',
+    rolUsuario: 'QuimicoFarmaceutico',
+    paqueteVerificado: true,
+    paquete: pkg,
+    valores: extNarrativaExpediente.registro,
+    alcance: ALCANCE_VALIDO,
+    confirmacionDatos: true,
+    conflictosCount: extNarrativaExpediente.conflictosCount,
+    invalidasCount: extNarrativaExpediente.invalidasCount,
+    requiereOCR: false,
+    errorLectura: false,
+    procedenciaResumen: [],
+  });
+  assert.equal(evalNarrativa.ok, true);
+  if (!evalNarrativa.ok) throw new Error('Falló evaluación de expediente narrativo 26/26');
+  assert.ok(Math.abs(evalNarrativa.puntaje - 0.576969457659) < 1e-6);
+  assert.equal(evalNarrativa.evento.evaluacion_ia?.estado_ia, 'evaluado_senal_positiva');
+  assert.equal(evalNarrativa.evento.evaluacion_ia?.alerta_qf, true);
+
+  // 9. Expediente antiguo sin evaluar y sin PDFs -> estado inicial 'sin_evaluar', análisis manual registra evento datos_insuficientes
+  const expAntiguoSinPdfs = crearExpedienteBase({
+    historia_clinica: [],
+    resultados_laboratorio: [],
+  });
+  assert.equal(obtenerEstadoIA(expAntiguoSinPdfs), 'sin_evaluar');
+  const eventoSinDocs = construirEventoIA(expAntiguoSinPdfs, 'qf_test', {
+    estado_ia: 'datos_insuficientes',
+    origen: 'analisis_manual',
+    documentos_fingerprint: calcularFingerprintDocumentosIA(expAntiguoSinPdfs),
+    puntaje: null,
+    alerta_qf: false,
+    resumen_motivo:
+      'Sin PDFs relevantes; 26/26 variables faltantes sin dato en el expediente.',
+  });
+  assert.equal(eventoSinDocs.evaluacion_ia?.estado_ia, 'datos_insuficientes');
+  assert.equal(eventoSinDocs.evaluacion_ia?.origen, 'analisis_manual');
+
   console.log(
     JSON.stringify({
       ok: true,
-      testsPassed: 7,
+      testsPassed: 9,
       demoScore: Number(resDemoQF.puntaje.toFixed(6)),
+      narrativeScore: Number(evalNarrativa.puntaje.toFixed(6)),
       casHistoryCount: filaServidor.historial_estados.length,
     })
   );
