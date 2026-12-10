@@ -1,0 +1,18 @@
+PAQUETE DE INTEGRACION ACADEMICA
+
+Este paquete reproduce una red ya entrenada y su preprocesador. No entrena ni mejora sus metricas. La comprobacion usa entradas sinteticas exclusivamente para verificar la conversion numerica.
+
+Archivos:
+- modelo_web_neutropenia.json: pesos, estadisticas ajustadas y casos de referencia.
+- motor_neutropenia.mjs: funciones preprocesar, puntuar y verificarPaquete.
+
+Para el desarrollador de AI Studio:
+1. Copiar el JSON a public/modelo_web_neutropenia.json y el motor a src/lib/motor_neutropenia.mjs.
+2. Antes de habilitar predicciones, cargar el JSON local y ejecutar verificarPaquete. Si falla, bloquear el formulario y mostrar el error. No inventar resultados alternativos.
+3. Generar los 26 campos segun input_columns. Usar selectores con las categorias EXACTAS de preprocessor.categories. Mantener valores de tipo numero o texto segun el JSON; no convertir todos a texto. Mantener los nombres originales en el objeto enviado a puntuar.
+4. Los ausentes se expresan como null. No sustituirlos por 0. Al predecir, mostrar que hubo imputacion cuando corresponda. No introducir normalizaciones distintas a las del motor.
+5. Mantener el uso con casos ficticios y la advertencia academica. Mostrar 'Puntaje experimental no calibrado', sin calificarlo como probabilidad clinica ni recomendar tratamientos. Las unidades y codificaciones no documentadas requieren diccionario de origen: no inventarlas.
+6. Conservar el historial de metricas como resultados de Colab: no atribuirlos al ensayo de conversion. No consultar Supabase para rellenar casos ni transmitir entradas a servicios de terceros.
+7. No agregar prediccion de interacciones: este modelo solo tiene el objetivo de neutropenia ciclo 4 de R-CHOP.
+
+Nota: los casos sinteticos de test_vectors pueden contener combinaciones o valores imposibles clinicamente. Son pruebas matematicas, no ejemplos de pacientes.

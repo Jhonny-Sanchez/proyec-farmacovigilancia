@@ -85,6 +85,7 @@ const AuditLogView = lazy(() => import('./components/AuditLogView'));
 const ConfiguracionView = lazy(() => import('./components/ConfiguracionView'));
 const GuiaUsuarioView = lazy(() => import('./components/GuiaUsuarioView'));
 const ProgramacionCitasView = lazy(() => import('./components/ProgramacionCitasView'));
+const LaboratorioIAView = lazy(() => import('./components/LaboratorioIAView'));
 import CambiarClaveModal from './components/CambiarClaveModal';
 
 // Icon imports
@@ -110,6 +111,7 @@ import {
   Calendar,
   KeyRound,
   CheckCircle2,
+  BrainCircuit,
 } from 'lucide-react';
 
 // Esqueleto de carga mostrado mientras se descarga el módulo de cada vista
@@ -250,10 +252,11 @@ export default function App() {
   // Search input in header
   const [globalSearch, setGlobalSearch] = useState('');
 
-  // Login inputs
+  // Login inputs & public academic AI Lab toggle
   const [loginUser, setLoginUser] = useState('');
   const [loginPass, setLoginPass] = useState('');
   const [loginError, setLoginError] = useState('');
+  const [showPublicAiLab, setShowPublicAiLab] = useState(false);
 
   // Notification list panel toggle
   const [showNotificationPanel, setShowNotificationPanel] = useState(false);
@@ -338,9 +341,15 @@ export default function App() {
       setCurrentUser((prev) => (prev ? { ...prev, rol: enBase.rol } : prev));
     }
   }, [users, currentUser]);
-  // Cargar todos los datos desde Supabase al iniciar.
-  // Si una tabla está vacía o aún no existe, se conserva el respaldo local.
+  // Cargar todos los datos desde Supabase solo cuando existe una sesión
+  // autenticada. La vista pública del experimento académico nunca consulta
+  // pacientes ni tablas de Supabase.
   useEffect(() => {
+    if (!currentUser) {
+      setSincronizando(false);
+      return;
+    }
+    setSincronizando(true);
     // Política de retención: primero se eliminan los PDF de registros
     // gestionados hace más de 4 meses y luego se cargan los datos al día.
     // Un resultado null significa fallo de lectura (se conserva la caché);
@@ -434,7 +443,7 @@ export default function App() {
     ];
     // El indicador de sincronización se oculta cuando todo terminó (bien o mal)
     Promise.allSettled(cargas).then(() => setSincronizando(false));
-  }, []);
+  }, [currentUser?.id_usuario]);
 
   // Operational scheduling handlers
   const handleAddProgramacion = (newProg: ProgramacionCita) => {
@@ -533,13 +542,25 @@ export default function App() {
 
     const remoto = await verificarCredenciales(loginUser.trim(), loginPass);
 
-    const matched = remoto.soportado
-      ? remoto.usuario
-      : users.find(
+    let matched: Usuario | null = null;
+    if (remoto.soportado) {
+      matched = remoto.usuario;
+    } else {
+      const buscarEnLista = (lista: Usuario[]) =>
+        lista.find(
           (u) =>
             u.nombre_usuario.toLowerCase() === loginUser.trim().toLowerCase() &&
             u.contrasena === loginPass
         ) || null;
+      matched = buscarEnLista(users);
+      if (!matched) {
+        const remotos = await fetchUsuarios();
+        if (remotos.length > 0) {
+          setUsers(remotos);
+          matched = buscarEnLista(remotos);
+        }
+      }
+    }
 
     if (!matched) {
       setLoginError('Nombre de usuario o contraseña incorrectos.');
@@ -553,6 +574,7 @@ export default function App() {
 
     // Success login
     setClaveSesion(loginPass);
+    setShowPublicAiLab(false);
     setCurrentUser(matched);
     setActivePage('dashboard');
     setSelectedError(null);
@@ -582,6 +604,7 @@ export default function App() {
       addAuditLog('Sesión Cerrada', `El usuario ${currentUser.nombre_usuario} cerró sesión voluntariamente.`);
     }
     setClaveSesion(null);
+    setShowPublicAiLab(false);
     setCurrentUser(null);
     setActivePage('dashboard');
     setSelectedError(null);
@@ -957,7 +980,13 @@ export default function App() {
 
     if (r === 'Administrador') return true; // Has total permission
 
-    if (page === 'dashboard' || page === 'registros' || page === 'detalle_registro' || page === 'guia_usuario') {
+    if (
+      page === 'dashboard' ||
+      page === 'registros' ||
+      page === 'detalle_registro' ||
+      page === 'guia_usuario' ||
+      page === 'laboratorio_ia'
+    ) {
       return true; // everyone sees these
     }
 
@@ -1131,6 +1160,8 @@ export default function App() {
             protocolos={protocolos}
           />
         );
+      case 'laboratorio_ia':
+        return <LaboratorioIAView />;
       default:
         return <div className="text-[#F3F4F6] text-xs">Página en construcción</div>;
     }
@@ -1138,6 +1169,22 @@ export default function App() {
 
   // Auth Guard
   if (!currentUser) {
+    if (showPublicAiLab) {
+      return (
+        <Suspense
+          fallback={
+            <div className="min-h-screen bg-[#0B1120] p-4 sm:p-6">
+              <PageLoader />
+            </div>
+          }
+        >
+          <LaboratorioIAView
+            modoPublico
+            onVolverInicio={() => setShowPublicAiLab(false)}
+          />
+        </Suspense>
+      );
+    }
     return (
       <div className="min-h-screen bg-[#0B1120] text-[#F3F4F6] flex flex-col items-center justify-center p-4 relative font-sans">
         {/* Background ambient lighting dots */}
@@ -1209,6 +1256,24 @@ export default function App() {
                 Ingresar al Sistema
               </button>
             </form>
+          </div>
+
+          <div className="bg-[#131B2E] border border-[#1F2937] rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <p className="text-xs font-semibold text-[#F3F4F6]">Laboratorio de IA</p>
+              <p className="text-[11px] text-[#9CA3AF]">
+                Experimento académico R-CHOP ciclo 4 · Acceso público
+              </p>
+            </div>
+            <button
+              id="login-public-ai-lab-btn"
+              type="button"
+              onClick={() => setShowPublicAiLab(true)}
+              className="inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-lg bg-[#0B1120] hover:bg-[#1F2937] border border-[#1F2937] text-xs font-semibold text-[#22D3EE] transition whitespace-nowrap shrink-0"
+            >
+              <BrainCircuit className="w-4 h-4" aria-hidden="true" />
+              Ver experimento académico
+            </button>
           </div>
 
         </div>
@@ -1383,6 +1448,23 @@ export default function App() {
                   Nuevo
                 </span>
               </span>
+            </button>
+
+            {/* Laboratorio de IA Link */}
+            <button
+              id="sidebar-link-ai-lab"
+              onClick={() => {
+                setActivePage('laboratorio_ia');
+                setSelectedError(null);
+              }}
+              className={`w-full flex items-center gap-3 px-5 py-2.5 text-xs font-semibold transition text-left ${
+                activePage === 'laboratorio_ia'
+                  ? 'bg-blue-600/15 border-l-4 border-[#3B82F6] text-[#22D3EE]'
+                  : 'text-[#9CA3AF] hover:bg-[#1F2937]/30 hover:text-[#F3F4F6] border-l-4 border-transparent'
+              }`}
+            >
+              <BrainCircuit className="w-4 h-4 text-[#22D3EE]" />
+              <span>Laboratorio de IA</span>
             </button>
           </div>
 
@@ -1719,6 +1801,18 @@ export default function App() {
             }`}
           >
             Guía 📖
+          </button>
+          <button
+            id="mobile-nav-ai-lab"
+            onClick={() => {
+              setActivePage('laboratorio_ia');
+              setSelectedError(null);
+            }}
+            className={`px-3 py-1 rounded transition whitespace-nowrap ${
+              activePage === 'laboratorio_ia' ? 'bg-[#3B82F6] text-white' : 'text-[#9CA3AF]'
+            }`}
+          >
+            Laboratorio IA
           </button>
         </div>
 
