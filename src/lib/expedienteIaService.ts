@@ -6,6 +6,7 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { obtenerEnlacePDF } from '../dataService';
+import { fetchSupabaseConRespaldo } from '../supabaseClient';
 import type { CategoriaDocIA, ProcedenciaVariableIA, RegistroError } from '../types';
 import {
   calcularFingerprintDocumentosIA,
@@ -109,7 +110,7 @@ export interface ResultadoAnalisisExpedienteIA {
 }
 
 async function descargarBytesPdfDefault(urlFirmada: string): Promise<Uint8Array> {
-  const resp = await fetch(urlFirmada);
+  const resp = await fetchSupabaseConRespaldo(urlFirmada);
   if (!resp.ok) {
     throw new Error(`HTTP ${resp.status} al descargar documento.`);
   }

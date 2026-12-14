@@ -585,17 +585,51 @@ export async function seedUsuarios(iniciales: Usuario[]) {
 // funciones no existen y sigue operando con el método anterior, para no dejar
 // a nadie fuera del sistema durante la transición.
 
-let soporteClaves: Promise<boolean> | null = null;
+type ResultadoSoporteClaves = 'ok' | 'no_soportado' | 'error_red';
 
-export function soportaClavesSeguras(): Promise<boolean> {
-  if (!soporteClaves) {
-    soporteClaves = Promise.resolve(
+let soporteClavesResultado: boolean | null = null;
+let soporteClavesEnCurso: Promise<ResultadoSoporteClaves> | null = null;
+
+function esErrorRedSupabase(
+  error?: { message?: string | null; code?: string | null } | null
+): boolean {
+  if (!error) return false;
+  const msg = error.message ?? '';
+  return !error.code && /failed to fetch|networkerror|load failed|fetch/i.test(msg);
+}
+
+async function consultarSoporteClaves(): Promise<ResultadoSoporteClaves> {
+  if (soporteClavesResultado !== null) {
+    return soporteClavesResultado ? 'ok' : 'no_soportado';
+  }
+  if (!soporteClavesEnCurso) {
+    soporteClavesEnCurso = Promise.resolve(
       supabase.rpc('verificar_credenciales', { p_usuario: '', p_clave: '' })
     )
-      .then(({ error }) => !(error && error.code === FUNCION_INEXISTENTE))
-      .catch(() => false);
+      .then(({ error }): ResultadoSoporteClaves => {
+        if (error) {
+          if (error.code === FUNCION_INEXISTENTE || error.code === FUNCION_SQL_INEXISTENTE) {
+            soporteClavesResultado = false;
+            return 'no_soportado';
+          }
+          if (esErrorRedSupabase(error)) {
+            return 'error_red';
+          }
+        }
+        soporteClavesResultado = true;
+        return 'ok';
+      })
+      .catch((): ResultadoSoporteClaves => 'error_red')
+      .finally(() => {
+        soporteClavesEnCurso = null;
+      });
   }
-  return soporteClaves;
+  return soporteClavesEnCurso;
+}
+
+export async function soportaClavesSeguras(): Promise<boolean> {
+  const res = await consultarSoporteClaves();
+  return res === 'ok';
 }
 
 // Comprueba usuario y contraseña contra el servidor. Devuelve `soportado:
@@ -604,8 +638,17 @@ export function soportaClavesSeguras(): Promise<boolean> {
 export async function verificarCredenciales(
   nombreUsuario: string,
   clave: string
-): Promise<{ soportado: boolean; usuario: Usuario | null }> {
-  if (!(await soportaClavesSeguras())) return { soportado: false, usuario: null };
+): Promise<{ soportado: boolean; usuario: Usuario | null; errorConexion?: string }> {
+  const soporte = await consultarSoporteClaves();
+  if (soporte === 'error_red') {
+    return {
+      soportado: true,
+      usuario: null,
+      errorConexion:
+        'No se pudo conectar con la base de datos. Verifique su conexión e intente nuevamente.',
+    };
+  }
+  if (soporte === 'no_soportado') return { soportado: false, usuario: null };
 
   const { data, error } = await supabase.rpc('verificar_credenciales', {
     p_usuario: nombreUsuario,
@@ -613,6 +656,19 @@ export async function verificarCredenciales(
   });
 
   if (error) {
+    if (esErrorRedSupabase(error)) {
+      soporteClavesResultado = null;
+      return {
+        soportado: true,
+        usuario: null,
+        errorConexion:
+          'No se pudo conectar con la base de datos. Verifique su conexión e intente nuevamente.',
+      };
+    }
+    if (error.code === FUNCION_INEXISTENTE || error.code === FUNCION_SQL_INEXISTENTE) {
+      soporteClavesResultado = false;
+      return { soportado: false, usuario: null };
+    }
     console.error('Error al verificar credenciales:', error);
     return { soportado: true, usuario: null };
   }

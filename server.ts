@@ -118,6 +118,123 @@ function validarUrlExternaSegura(urlTexto: string): string | null {
   }
 }
 
+const SUPABASE_BASE_URL_PROXY = (() => {
+  const envUrl = process.env.VITE_SUPABASE_URL?.trim() || '';
+  const esPlaceholder =
+    !envUrl || /tu_proyecto|your[_-]|placeholder|example\.com/i.test(envUrl);
+  const raw = esPlaceholder ? 'https://nwwtvuptqxphcprzaueb.supabase.co' : envUrl;
+  const normalizada = raw
+    .trim()
+    .replace(/\/rest\/v1\/?$/i, '')
+    .replace(/\/+$/, '');
+  const segura = validarUrlExternaSegura(normalizada);
+  if (!segura) return null;
+  try {
+    return new URL(segura).hostname.includes('_')
+      ? 'https://nwwtvuptqxphcprzaueb.supabase.co'
+      : segura;
+  } catch {
+    return 'https://nwwtvuptqxphcprzaueb.supabase.co';
+  }
+})();
+
+const CABECERAS_PROXY_SUPABASE_ENTRADA = new Set([
+  'apikey',
+  'authorization',
+  'content-type',
+  'prefer',
+  'range',
+  'accept',
+  'accept-profile',
+  'content-profile',
+  'x-client-info',
+  'x-upsert',
+]);
+
+const CABECERAS_PROXY_SUPABASE_SALIDA = [
+  'content-type',
+  'content-range',
+  'content-disposition',
+  'cache-control',
+] as const;
+
+async function manejarProxySupabase(req: Request, res: Response) {
+  res.setHeader('x-supabase-proxy', '1');
+
+  if (!SUPABASE_BASE_URL_PROXY) {
+    res.status(503).json({ error: 'URL de Supabase no configurada o inválida en el servidor.' });
+    return;
+  }
+
+  const metodo = req.method.toUpperCase();
+  if (!['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'].includes(metodo)) {
+    res.status(405).json({ error: 'Método HTTP no permitido.' });
+    return;
+  }
+
+  const rutaConQuery = req.url || '/';
+  const [soloRuta] = rutaConQuery.split('?');
+  if (
+    !/^\/(rest|storage|auth)\/v1(\/|$)/.test(soloRuta) ||
+    soloRuta.includes('..') ||
+    soloRuta.includes('\\') ||
+    soloRuta.includes('@') ||
+    soloRuta.includes('//')
+  ) {
+    res.status(400).json({ error: 'Ruta de Supabase no permitida.' });
+    return;
+  }
+
+  let destino: URL;
+  try {
+    destino = new URL(rutaConQuery, `${SUPABASE_BASE_URL_PROXY}/`);
+    if (destino.origin !== new URL(SUPABASE_BASE_URL_PROXY).origin) {
+      res.status(400).json({ error: 'Destino fuera del origen de Supabase.' });
+      return;
+    }
+  } catch {
+    res.status(400).json({ error: 'Ruta de solicitud inválida.' });
+    return;
+  }
+
+  const cabecerasReenvio = new Headers();
+  for (const [clave, valor] of Object.entries(req.headers)) {
+    const k = clave.toLowerCase();
+    if (!CABECERAS_PROXY_SUPABASE_ENTRADA.has(k) || valor === undefined) continue;
+    cabecerasReenvio.set(k, Array.isArray(valor) ? valor.join(', ') : valor);
+  }
+
+  try {
+    const tieneCuerpo = !['GET', 'HEAD', 'OPTIONS'].includes(metodo);
+    const cuerpoBuffer =
+      tieneCuerpo && Buffer.isBuffer(req.body) && req.body.length > 0 ? req.body : undefined;
+
+    const upstream = await fetch(destino.toString(), {
+      method: metodo,
+      headers: cabecerasReenvio,
+      body: cuerpoBuffer ? new Uint8Array(cuerpoBuffer) : undefined,
+    });
+
+    res.status(upstream.status);
+    for (const nombreCab of CABECERAS_PROXY_SUPABASE_SALIDA) {
+      const v = upstream.headers.get(nombreCab);
+      if (v) res.setHeader(nombreCab, v);
+    }
+
+    if (metodo === 'HEAD') {
+      res.end();
+      return;
+    }
+
+    const bytes = Buffer.from(await upstream.arrayBuffer());
+    res.send(bytes);
+  } catch {
+    res.status(502).json({
+      error: 'No se pudo contactar a Supabase desde el servidor proxy.',
+    });
+  }
+}
+
 function validarSolicitud(
   body: unknown
 ): { ok: true; datos: SolicitudInterpretarExperimento } | { ok: false; error: string } {
@@ -340,6 +457,152 @@ async function consultarAnthropic(
   return bloqueTexto?.trim() ?? '';
 }
 
+async function ejecutarConsultaProveedorIA(
+  definicion: DefinicionProveedorIA,
+  apiKey: string,
+  modeloOpcional: string | undefined,
+  prompt: string
+): Promise<{ modeloUsado: string; texto: string }> {
+  let modeloUsado = modeloOpcional || definicion.modeloPorDefecto;
+  let texto = '';
+
+  if (definicion.id === 'gemini') {
+    texto = await consultarGemini(apiKey, modeloUsado, prompt);
+  } else if (definicion.id === 'openai') {
+    modeloUsado =
+      modeloOpcional || process.env.OPENAI_MODEL?.trim() || definicion.modeloPorDefecto;
+    texto = await consultarChatCompletions(
+      'https://api.openai.com/v1/chat/completions',
+      apiKey,
+      modeloUsado,
+      prompt
+    );
+  } else if (definicion.id === 'deepseek') {
+    modeloUsado =
+      modeloOpcional || process.env.DEEPSEEK_MODEL?.trim() || definicion.modeloPorDefecto;
+    texto = await consultarChatCompletions(
+      'https://api.deepseek.com/chat/completions',
+      apiKey,
+      modeloUsado,
+      prompt
+    );
+  } else if (definicion.id === 'anthropic') {
+    modeloUsado =
+      modeloOpcional || process.env.ANTHROPIC_MODEL?.trim() || definicion.modeloPorDefecto;
+    texto = await consultarAnthropic(apiKey, modeloUsado, prompt);
+  } else {
+    const baseUrlRaw = process.env.AI_COMPATIBLE_BASE_URL?.trim();
+    const baseUrlSegura = baseUrlRaw ? validarUrlExternaSegura(baseUrlRaw) : null;
+    if (!baseUrlSegura) {
+      const err = new Error(
+        'Falta configurar AI_COMPATIBLE_BASE_URL con una dirección HTTPS pública válida en Configuración > Secretos.'
+      ) as Error & { statusLocal?: number };
+      err.statusLocal = 503;
+      throw err;
+    }
+    modeloUsado =
+      modeloOpcional || process.env.AI_COMPATIBLE_MODEL?.trim() || definicion.modeloPorDefecto;
+    const endpoint = baseUrlSegura.endsWith('/chat/completions')
+      ? baseUrlSegura
+      : `${baseUrlSegura}/chat/completions`;
+    texto = await consultarChatCompletions(endpoint, apiKey, modeloUsado, prompt);
+  }
+
+  return { modeloUsado, texto };
+}
+
+function responderErrorProveedorIA(
+  res: Response,
+  definicion: DefinicionProveedorIA,
+  err: unknown
+) {
+  const statusLocal = (err as { statusLocal?: number })?.statusLocal;
+  const mensajeRaw = err instanceof Error ? err.message : 'Error al consultar el proveedor.';
+  if (statusLocal === 503) {
+    res.status(503).json({ error: mensajeRaw });
+    return;
+  }
+  const status = (err as { status?: number })?.status;
+  if (
+    status === 400 ||
+    status === 401 ||
+    status === 403 ||
+    /API_KEY_INVALID|PERMISSION_DENIED|invalid_api_key|authentication/i.test(mensajeRaw)
+  ) {
+    res.status(502).json({
+      error: `La clave ${definicion.variableSecreto} de ${definicion.nombre} fue rechazada o no tiene permisos. Verifica el valor configurado en Configuración > Secretos.`,
+    });
+    return;
+  }
+  if (status === 429 || /RESOURCE_EXHAUSTED|rate_limit|quota/i.test(mensajeRaw)) {
+    res.status(429).json({
+      error: `Se alcanzó el límite de cuota en ${definicion.nombre}. Intenta nuevamente en unos segundos.`,
+    });
+    return;
+  }
+  res.status(502).json({
+    error: `No se pudo contactar a ${definicion.nombre} en este momento.`,
+  });
+}
+
+async function manejarPruebaProveedor(req: Request, res: Response) {
+  const raw =
+    req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+      ? (req.body as Record<string, unknown>)
+      : {};
+
+  const proveedor: ProveedorIAId =
+    raw.proveedor === undefined ? 'gemini' : esProveedorValido(raw.proveedor) ? raw.proveedor : 'gemini';
+  if (raw.proveedor !== undefined && !esProveedorValido(raw.proveedor)) {
+    res.status(400).json({ error: 'El proveedor de IA seleccionado no es válido.' });
+    return;
+  }
+
+  let modeloOpcional: string | undefined;
+  if (raw.modeloOpcional !== undefined && raw.modeloOpcional !== '') {
+    if (
+      typeof raw.modeloOpcional !== 'string' ||
+      !/^[a-zA-Z0-9._:/-]{2,80}$/.test(raw.modeloOpcional.trim())
+    ) {
+      res.status(400).json({ error: 'El nombre de modelo opcional contiene caracteres inválidos.' });
+      return;
+    }
+    modeloOpcional = raw.modeloOpcional.trim();
+  }
+
+  const definicion = PROVEEDORES_IA.find((p) => p.id === proveedor)!;
+  const apiKey = process.env[definicion.variableSecreto]?.trim();
+  if (!apiKey) {
+    res.status(503).json({
+      error: `La clave ${definicion.variableSecreto} para ${definicion.nombre} no está configurada en el servidor. Agrégala en Configuración > Secretos (Settings > Secrets).`,
+    });
+    return;
+  }
+
+  try {
+    const { modeloUsado, texto } = await ejecutarConsultaProveedorIA(
+      definicion,
+      apiKey,
+      modeloOpcional,
+      'Responde únicamente con una frase breve en español confirmando que la conexión académica está activa (sin datos clínicos).'
+    );
+    if (!texto) {
+      res.status(502).json({
+        error: `El proveedor ${definicion.nombre} devolvió una respuesta vacía al verificar la conexión.`,
+      });
+      return;
+    }
+    res.json({
+      ok: true,
+      proveedor: definicion.nombre,
+      modelo: modeloUsado,
+      respuesta: texto,
+    });
+  } catch (err) {
+    responderErrorProveedorIA(res, definicion, err);
+  }
+}
+
 async function manejarInterpretacionIA(req: Request, res: Response) {
   const validacion = validarSolicitud(req.body);
   if ('error' in validacion) {
@@ -391,50 +654,12 @@ async function manejarInterpretacionIA(req: Request, res: Response) {
   ].join('\n');
 
   try {
-    let modeloUsado = modeloOpcional || definicion.modeloPorDefecto;
-    let texto = '';
-
-    if (proveedor === 'gemini') {
-      texto = await consultarGemini(apiKey, modeloUsado, prompt);
-    } else if (proveedor === 'openai') {
-      modeloUsado =
-        modeloOpcional || process.env.OPENAI_MODEL?.trim() || definicion.modeloPorDefecto;
-      texto = await consultarChatCompletions(
-        'https://api.openai.com/v1/chat/completions',
-        apiKey,
-        modeloUsado,
-        prompt
-      );
-    } else if (proveedor === 'deepseek') {
-      modeloUsado =
-        modeloOpcional || process.env.DEEPSEEK_MODEL?.trim() || definicion.modeloPorDefecto;
-      texto = await consultarChatCompletions(
-        'https://api.deepseek.com/chat/completions',
-        apiKey,
-        modeloUsado,
-        prompt
-      );
-    } else if (proveedor === 'anthropic') {
-      modeloUsado =
-        modeloOpcional || process.env.ANTHROPIC_MODEL?.trim() || definicion.modeloPorDefecto;
-      texto = await consultarAnthropic(apiKey, modeloUsado, prompt);
-    } else {
-      const baseUrlRaw = process.env.AI_COMPATIBLE_BASE_URL?.trim();
-      const baseUrlSegura = baseUrlRaw ? validarUrlExternaSegura(baseUrlRaw) : null;
-      if (!baseUrlSegura) {
-        res.status(503).json({
-          error:
-            'Falta configurar AI_COMPATIBLE_BASE_URL con una dirección HTTPS pública válida en Configuración > Secretos.',
-        });
-        return;
-      }
-      modeloUsado =
-        modeloOpcional || process.env.AI_COMPATIBLE_MODEL?.trim() || definicion.modeloPorDefecto;
-      const endpoint = baseUrlSegura.endsWith('/chat/completions')
-        ? baseUrlSegura
-        : `${baseUrlSegura}/chat/completions`;
-      texto = await consultarChatCompletions(endpoint, apiKey, modeloUsado, prompt);
-    }
+    const { modeloUsado, texto } = await ejecutarConsultaProveedorIA(
+      definicion,
+      apiKey,
+      modeloOpcional,
+      prompt
+    );
 
     if (!texto) {
       res.status(502).json({
@@ -450,35 +675,21 @@ async function manejarInterpretacionIA(req: Request, res: Response) {
       explicacion: texto,
     });
   } catch (err) {
-    const mensajeRaw = err instanceof Error ? err.message : 'Error al consultar el proveedor.';
-    const status = (err as { status?: number })?.status;
-    if (
-      status === 400 ||
-      status === 401 ||
-      status === 403 ||
-      /API_KEY_INVALID|PERMISSION_DENIED|invalid_api_key|authentication/i.test(mensajeRaw)
-    ) {
-      res.status(502).json({
-        error: `La clave ${definicion.variableSecreto} de ${definicion.nombre} fue rechazada o no tiene permisos. Verifica el valor configurado en Configuración > Secretos.`,
-      });
-      return;
-    }
-    if (status === 429 || /RESOURCE_EXHAUSTED|rate_limit|quota/i.test(mensajeRaw)) {
-      res.status(429).json({
-        error: `Se alcanzó el límite de cuota en ${definicion.nombre}. Intenta nuevamente en unos segundos.`,
-      });
-      return;
-    }
-    res.status(502).json({
-      error: `No se pudo obtener la explicación desde ${definicion.nombre} en este momento.`,
-    });
+    responderErrorProveedorIA(res, definicion, err);
   }
 }
 
 async function iniciarServidor() {
   const app = express();
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '32kb' }));
+
+  app.use(
+    '/api/supabase',
+    express.raw({ type: '*/*', limit: '25mb' }),
+    manejarProxySupabase
+  );
+
+  const jsonLimitado = express.json({ limit: '32kb' });
 
   app.get('/api/ia/proveedores', (_req: Request, res: Response) => {
     res.json({
@@ -494,8 +705,9 @@ async function iniciarServidor() {
     });
   });
 
-  app.post('/api/ia/interpretar-experimento', manejarInterpretacionIA);
-  app.post('/api/gemini/interpretar-experimento', manejarInterpretacionIA);
+  app.post('/api/ia/probar-proveedor', jsonLimitado, manejarPruebaProveedor);
+  app.post('/api/ia/interpretar-experimento', jsonLimitado, manejarInterpretacionIA);
+  app.post('/api/gemini/interpretar-experimento', jsonLimitado, manejarInterpretacionIA);
 
   app.all('/api/{*splat}', (_req: Request, res: Response) => {
     res.status(404).json({ error: 'Ruta de API no encontrada.' });

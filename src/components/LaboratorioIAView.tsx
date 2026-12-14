@@ -19,15 +19,17 @@ import {
   FlaskConical,
   Info,
   Loader2,
-  Plug,
   RefreshCw,
   RotateCcw,
-  Server,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
   XCircle,
 } from 'lucide-react';
+import ProveedoresIAModule, {
+  PROVEEDORES_IA_CATALOGO_DEFAULT,
+  type ProveedorIAId,
+} from './ProveedoresIAModule';
 import { puntuar, verificarPaquete } from '../lib/motor_neutropenia.mjs';
 import type {
   PaqueteModeloNeutropenia,
@@ -81,6 +83,10 @@ interface LaboratorioIAViewProps {
   ) => Promise<{ ok: boolean; mensaje?: string; eventoGuardado?: StateHistoryItem }>;
   onVolverExpediente?: () => void;
   onSalirDemoFicticio?: () => void;
+  proveedorIASeleccionado?: ProveedorIAId;
+  onCambiarProveedorIA?: (id: ProveedorIAId) => void;
+  modeloIAPersonalizado?: string;
+  onCambiarModeloIA?: (modelo: string) => void;
 }
 
 type CuadranteMatriz = 'vp' | 'fn' | 'fp' | 'vn';
@@ -217,67 +223,6 @@ interface CampoFormularioDefinicion {
   tipoDato: 'número' | 'texto';
 }
 
-type ProveedorIAId = 'gemini' | 'openai' | 'anthropic' | 'deepseek' | 'compatible';
-
-interface ProveedorIACatalogo {
-  id: ProveedorIAId;
-  nombre: string;
-  empresa: string;
-  modeloPorDefecto: string;
-  variableSecreto: string;
-  variablesOpcionales: string[];
-  descripcionEs: string;
-}
-
-const PROVEEDORES_IA_CATALOGO_DEFAULT: ProveedorIACatalogo[] = [
-  {
-    id: 'gemini',
-    nombre: 'Google Gemini',
-    empresa: 'Google',
-    modeloPorDefecto: 'gemini-4-hydrogen',
-    variableSecreto: 'GEMINI_API_KEY',
-    variablesOpcionales: [],
-    descripcionEs: 'Modelos Gemini conectados mediante el SDK oficial en el servidor.',
-  },
-  {
-    id: 'openai',
-    nombre: 'OpenAI',
-    empresa: 'OpenAI',
-    modeloPorDefecto: 'gpt-4o-mini',
-    variableSecreto: 'OPENAI_API_KEY',
-    variablesOpcionales: ['OPENAI_MODEL'],
-    descripcionEs: 'Modelos GPT de OpenAI conectados por ruta segura en el servidor.',
-  },
-  {
-    id: 'anthropic',
-    nombre: 'Anthropic Claude',
-    empresa: 'Anthropic',
-    modeloPorDefecto: 'claude-3-5-haiku-latest',
-    variableSecreto: 'ANTHROPIC_API_KEY',
-    variablesOpcionales: ['ANTHROPIC_MODEL'],
-    descripcionEs: 'Modelos Claude de Anthropic conectados desde el servidor.',
-  },
-  {
-    id: 'deepseek',
-    nombre: 'DeepSeek',
-    empresa: 'DeepSeek',
-    modeloPorDefecto: 'deepseek-chat',
-    variableSecreto: 'DEEPSEEK_API_KEY',
-    variablesOpcionales: ['DEEPSEEK_MODEL'],
-    descripcionEs: 'Modelos DeepSeek conectados desde el servidor.',
-  },
-  {
-    id: 'compatible',
-    nombre: 'Proveedor compatible con OpenAI',
-    empresa: 'Groq / Mistral / OpenRouter / Otros',
-    modeloPorDefecto: 'llama-3.3-70b-versatile',
-    variableSecreto: 'AI_COMPATIBLE_API_KEY',
-    variablesOpcionales: ['AI_COMPATIBLE_BASE_URL', 'AI_COMPATIBLE_MODEL'],
-    descripcionEs:
-      'Cualquier API externa compatible con el estándar Chat Completions usando HTTPS público.',
-  },
-];
-
 interface ComparacionPruebaTecnica {
   referencia: number;
   diferenciaAbsoluta: number;
@@ -332,6 +277,10 @@ export default function LaboratorioIAView({
   onGuardarEventoIA,
   onVolverExpediente,
   onSalirDemoFicticio,
+  proveedorIASeleccionado: proveedorProp,
+  onCambiarProveedorIA,
+  modeloIAPersonalizado: modeloProp,
+  onCambiarModeloIA,
 }: LaboratorioIAViewProps) {
   // Aislamiento estricto: en vista pública jamás se lee ni renderiza contexto de expediente
   const expedienteActivo = modoPublico ? null : expedienteContexto;
@@ -391,11 +340,29 @@ export default function LaboratorioIAView({
   const [pdfRevisadoConfirmado, setPdfRevisadoConfirmado] = useState(false);
 
   // Módulo de conexión de proveedores externos de IA (exclusivo para simulaciones sintéticas sin datos clínicos)
-  const [proveedoresIA, setProveedoresIA] = useState<ProveedorIACatalogo[]>(
-    PROVEEDORES_IA_CATALOGO_DEFAULT
-  );
-  const [proveedorIASeleccionado, setProveedorIASeleccionado] = useState<ProveedorIAId>('gemini');
-  const [modeloIAPersonalizado, setModeloIAPersonalizado] = useState('');
+  const [proveedorIALocal, setProveedorIALocal] = useState<ProveedorIAId>('gemini');
+  const [modeloIALocal, setModeloIALocal] = useState('');
+  const proveedorIASeleccionado = proveedorProp ?? proveedorIALocal;
+  const modeloIAPersonalizado = modeloProp ?? modeloIALocal;
+
+  const actualizarProveedorIA = (id: ProveedorIAId) => {
+    if (onCambiarProveedorIA) {
+      onCambiarProveedorIA(id);
+    } else {
+      setProveedorIALocal(id);
+    }
+    setExplicacionGemini(null);
+    setErrorExplicacionGemini(null);
+  };
+
+  const actualizarModeloIA = (modelo: string) => {
+    if (onCambiarModeloIA) {
+      onCambiarModeloIA(modelo);
+    } else {
+      setModeloIALocal(modelo);
+    }
+  };
+
   const [cargandoExplicacionGemini, setCargandoExplicacionGemini] = useState(false);
   const [explicacionGemini, setExplicacionGemini] = useState<{
     proveedor: string;
@@ -471,28 +438,11 @@ export default function LaboratorioIAView({
     return () => controller.abort();
   }, [cargarYVerificarPaquete]);
 
-  useEffect(() => {
-    if (expedienteActivo) return;
-    const controller = new AbortController();
-    fetch('/api/ia/proveedores', { signal: controller.signal })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data: { proveedores?: ProveedorIACatalogo[] } | null) => {
-        if (Array.isArray(data?.proveedores) && data.proveedores.length > 0) {
-          setProveedoresIA(data.proveedores);
-        }
-      })
-      .catch(() => {
-        // Conserva catálogo base si el entorno es estático
-      });
-    return () => controller.abort();
-  }, [expedienteActivo]);
-
   const proveedorActual = useMemo(
     () =>
-      proveedoresIA.find((p) => p.id === proveedorIASeleccionado) ??
-      proveedoresIA[0] ??
+      PROVEEDORES_IA_CATALOGO_DEFAULT.find((p) => p.id === proveedorIASeleccionado) ??
       PROVEEDORES_IA_CATALOGO_DEFAULT[0],
-    [proveedoresIA, proveedorIASeleccionado]
+    [proveedorIASeleccionado]
   );
 
   const camposFormulario = useMemo<CampoFormularioDefinicion[]>(() => {
@@ -1638,6 +1588,16 @@ export default function LaboratorioIAView({
               </div>
             )}
           </section>
+        )}
+
+        {/* Módulo de conexión multi-empresa de proveedores de IA en posición destacada */}
+        {!expedienteActivo && (
+          <ProveedoresIAModule
+            proveedorSeleccionado={proveedorIASeleccionado}
+            onCambiarProveedor={actualizarProveedorIA}
+            modeloPersonalizado={modeloIAPersonalizado}
+            onCambiarModelo={actualizarModeloIA}
+          />
         )}
 
         {/* Subtítulo explícito de separación histórica */}
@@ -3274,104 +3234,6 @@ export default function LaboratorioIAView({
             </div>
           )}
         </section>
-
-        {/* Módulo de conexión multi-empresa de proveedores de IA (exclusivo de demostraciones sintéticas) */}
-        {!expedienteActivo && (
-          <section
-            id="ai-lab-providers-connector"
-            aria-label="Módulo de conexión con proveedores externos de inteligencia artificial"
-            className="bg-[#131B2E] border border-[#1F2937] rounded-xl p-5 sm:p-6 space-y-4"
-          >
-            <div className="flex flex-col md:flex-row md:items-start justify-between gap-3 border-b border-[#1F2937] pb-4">
-              <div className="space-y-1 max-w-3xl">
-                <div className="flex items-center gap-2 text-xs font-semibold text-[#22D3EE]">
-                  <Plug className="w-4 h-4" aria-hidden="true" />
-                  <span>Módulo de conexión con empresas de IA externa</span>
-                </div>
-                <h3 className="text-base sm:text-lg font-bold text-[#F3F4F6]">
-                  Conexión segura de claves API por proveedor (Google Gemini, OpenAI, Anthropic y otros)
-                </h3>
-                <p className="text-xs text-[#9CA3AF] leading-relaxed">
-                  Seleccione la empresa y el modelo con el que desea generar explicaciones educativas sobre simulaciones sintéticas. Las claves privadas se almacenan exclusivamente en el servidor mediante Configuración &gt; Secretos y nunca se ingresan ni exponen en el navegador. Los expedientes reales de pacientes jamás se envían a proveedores externos.
-                </p>
-              </div>
-              <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0B1120] border border-[#1F2937] text-[11px] text-[#9CA3AF] shrink-0 self-start">
-                <Server className="w-3.5 h-3.5 text-[#22D3EE]" aria-hidden="true" />
-                Solo entorno servidor
-              </span>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div className="space-y-1.5">
-                <label
-                  htmlFor="ai-provider-select"
-                  className="block text-xs font-semibold text-[#D1D5DB]"
-                >
-                  Empresa / proveedor de inteligencia artificial
-                </label>
-                <select
-                  id="ai-provider-select"
-                  value={proveedorIASeleccionado}
-                  onChange={(e) => {
-                    setProveedorIASeleccionado(e.target.value as ProveedorIAId);
-                    setModeloIAPersonalizado('');
-                    setExplicacionGemini(null);
-                    setErrorExplicacionGemini(null);
-                  }}
-                  className="w-full rounded-lg bg-[#0B1120] border border-[#1F2937] focus:border-[#22D3EE] focus:outline-none px-3 py-2 text-xs text-[#F3F4F6]"
-                >
-                  {proveedoresIA.map((prov) => (
-                    <option key={prov.id} value={prov.id}>
-                      {prov.nombre} ({prov.empresa})
-                    </option>
-                  ))}
-                </select>
-                <p className="text-[11px] text-[#9CA3AF]">{proveedorActual.descripcionEs}</p>
-              </div>
-
-              <div className="space-y-1.5">
-                <label
-                  htmlFor="ai-provider-model-input"
-                  className="block text-xs font-semibold text-[#D1D5DB]"
-                >
-                  Identificador de modelo (opcional)
-                </label>
-                <input
-                  id="ai-provider-model-input"
-                  type="text"
-                  value={modeloIAPersonalizado}
-                  onChange={(e) => setModeloIAPersonalizado(e.target.value)}
-                  placeholder={`Predeterminado: ${proveedorActual.modeloPorDefecto}`}
-                  className="w-full rounded-lg bg-[#0B1120] border border-[#1F2937] focus:border-[#22D3EE] focus:outline-none px-3 py-2 text-xs text-[#F3F4F6] placeholder:text-[#6B7280]"
-                />
-                <p className="text-[11px] text-[#9CA3AF]">
-                  Si se deja vacío, el servidor utilizará el modelo predeterminado del proveedor.
-                </p>
-              </div>
-            </div>
-
-            <div className="bg-[#0B1120] border border-[#1F2937] rounded-lg p-3.5 text-xs text-[#D1D5DB] space-y-1.5">
-              <p className="font-semibold text-[#F3F4F6]">
-                Variables requeridas en el servidor para {proveedorActual.nombre}:
-              </p>
-              <p className="text-[#9CA3AF]">
-                Registre la clave secreta en <strong className="text-[#F3F4F6]">Configuración &gt; Secretos</strong> bajo el nombre{' '}
-                <code className="font-mono text-[#22D3EE]">{proveedorActual.variableSecreto}</code>
-                {proveedorActual.variablesOpcionales.length > 0 && (
-                  <>
-                    {' '}
-                    (variables opcionales de configuración:{' '}
-                    <code className="font-mono text-[#D1D5DB]">
-                      {proveedorActual.variablesOpcionales.join(', ')}
-                    </code>
-                    )
-                  </>
-                )}
-                .
-              </p>
-            </div>
-          </section>
-        )}
 
         {/* Nota metodológica de cierre */}
         <footer className="border-t border-[#1F2937] pt-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-[#9CA3AF]">

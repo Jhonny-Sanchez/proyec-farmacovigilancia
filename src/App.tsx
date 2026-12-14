@@ -109,6 +109,8 @@ const ConfiguracionView = lazy(() => import('./components/ConfiguracionView'));
 const GuiaUsuarioView = lazy(() => import('./components/GuiaUsuarioView'));
 const ProgramacionCitasView = lazy(() => import('./components/ProgramacionCitasView'));
 const LaboratorioIAView = lazy(() => import('./components/LaboratorioIAView'));
+const ProveedoresIAModule = lazy(() => import('./components/ProveedoresIAModule'));
+import type { ProveedorIAId } from './components/ProveedoresIAModule';
 import CambiarClaveModal from './components/CambiarClaveModal';
 
 // Icon imports
@@ -135,6 +137,7 @@ import {
   KeyRound,
   CheckCircle2,
   BrainCircuit,
+  Plug,
 } from 'lucide-react';
 
 // Esqueleto de carga mostrado mientras se descarga el módulo de cada vista
@@ -308,6 +311,26 @@ export default function App() {
   const [demoAiRecord, setDemoAiRecord] = useState<RegistroError | null>(null);
   const demoArchivoLocalRef = useRef<ArchivoLocalDocIA | null>(null);
   const pendingUpdatePromiseRef = useRef<Record<string, Promise<unknown>>>({});
+
+  // Preferencia UI de proveedor/modelo para explicaciones sintéticas (nunca contiene llaves API)
+  const [proveedorIA, setProveedorIA] = useState<ProveedorIAId>(() => {
+    const saved = localStorage.getItem('onco_ai_provider');
+    if (
+      saved === 'gemini' ||
+      saved === 'openai' ||
+      saved === 'anthropic' ||
+      saved === 'deepseek' ||
+      saved === 'compatible'
+    ) {
+      return saved;
+    }
+    return 'gemini';
+  });
+  const [modeloIA, setModeloIA] = useState('');
+  const actualizarProveedorIA = (id: ProveedorIAId) => {
+    setProveedorIA(id);
+    localStorage.setItem('onco_ai_provider', id);
+  };
 
   const limpiarEstadoIASesion = () => {
     setSelectedAiRecordId(null);
@@ -587,6 +610,11 @@ export default function App() {
     }
 
     const remoto = await verificarCredenciales(loginUser.trim(), loginPass);
+
+    if (remoto.errorConexion) {
+      setLoginError(remoto.errorConexion);
+      return;
+    }
 
     let matched: Usuario | null = null;
     if (remoto.soportado) {
@@ -1358,7 +1386,8 @@ export default function App() {
       page === 'registros' ||
       page === 'detalle_registro' ||
       page === 'guia_usuario' ||
-      page === 'laboratorio_ia'
+      page === 'laboratorio_ia' ||
+      page === 'proveedores_ia'
     ) {
       return true; // everyone sees these
     }
@@ -1603,9 +1632,33 @@ export default function App() {
               setSelectedAiRecordId(null);
               setAiReturnFromDetail(false);
             }}
+            proveedorIASeleccionado={proveedorIA}
+            onCambiarProveedorIA={actualizarProveedorIA}
+            modeloIAPersonalizado={modeloIA}
+            onCambiarModeloIA={setModeloIA}
           />
         );
       }
+      case 'proveedores_ia':
+        return (
+          <ProveedoresIAModule
+            esVistaIndependiente
+            proveedorSeleccionado={proveedorIA}
+            onCambiarProveedor={actualizarProveedorIA}
+            modeloPersonalizado={modeloIA}
+            onCambiarModelo={setModeloIA}
+            onVolver={() => {
+              setActivePage('dashboard');
+              setSelectedError(null);
+            }}
+            onIrLaboratorio={() => {
+              setActivePage('laboratorio_ia');
+              setSelectedError(null);
+              setSelectedAiRecordId(null);
+              setAiReturnFromDetail(false);
+            }}
+          />
+        );
       default:
         return <div className="text-[#F3F4F6] text-xs">Página en construcción</div>;
     }
@@ -1625,6 +1678,10 @@ export default function App() {
           <LaboratorioIAView
             modoPublico
             onVolverInicio={() => setShowPublicAiLab(false)}
+            proveedorIASeleccionado={proveedorIA}
+            onCambiarProveedorIA={actualizarProveedorIA}
+            modeloIAPersonalizado={modeloIA}
+            onCambiarModeloIA={setModeloIA}
           />
         </Suspense>
       );
@@ -1911,6 +1968,23 @@ export default function App() {
             >
               <BrainCircuit className="w-4 h-4 text-[#22D3EE]" />
               <span>Laboratorio de IA</span>
+            </button>
+
+            {/* Conexiones IA (API) Link */}
+            <button
+              id="sidebar-link-ai-providers"
+              onClick={() => {
+                setActivePage('proveedores_ia');
+                setSelectedError(null);
+              }}
+              className={`w-full flex items-center gap-3 px-5 py-2.5 text-xs font-semibold transition text-left ${
+                activePage === 'proveedores_ia'
+                  ? 'bg-blue-600/15 border-l-4 border-[#3B82F6] text-[#22D3EE]'
+                  : 'text-[#9CA3AF] hover:bg-[#1F2937]/30 hover:text-[#F3F4F6] border-l-4 border-transparent'
+              }`}
+            >
+              <Plug className="w-4 h-4 text-[#22D3EE]" />
+              <span>Conexiones IA (API)</span>
             </button>
           </div>
 
@@ -2312,6 +2386,18 @@ export default function App() {
             }`}
           >
             Laboratorio IA
+          </button>
+          <button
+            id="mobile-nav-ai-providers"
+            onClick={() => {
+              setActivePage('proveedores_ia');
+              setSelectedError(null);
+            }}
+            className={`px-3 py-1 rounded transition whitespace-nowrap ${
+              activePage === 'proveedores_ia' ? 'bg-[#22D3EE] text-[#0B1120] font-bold' : 'text-[#9CA3AF]'
+            }`}
+          >
+            Conexiones IA
           </button>
         </div>
 
