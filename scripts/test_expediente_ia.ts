@@ -6,7 +6,13 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
-import { appendEventoIA, type RegistroHistorialStore } from '../src/dataService';
+import { createClient } from '@supabase/supabase-js';
+import {
+  MENSAJE_FALTA_RPC_IA,
+  appendEventoIA,
+  crearSupabaseHistorialStore,
+  type RegistroHistorialStore,
+} from '../src/dataService';
 import { jsPDF } from 'jspdf';
 import {
   DEMO_IA_RECORD_ID,
@@ -647,13 +653,289 @@ async function runTests() {
   assert.equal(eventoSinDocs.evaluacion_ia?.estado_ia, 'datos_insuficientes');
   assert.equal(eventoSinDocs.evaluacion_ia?.origen, 'analisis_manual');
 
+  // 10. Regresión RPC append_evento_ia_cas con cliente @supabase/supabase-js real + fakeFetch:
+  //     - Historial > 300 KB en POST body (URL y headers pequeños, cero fallback a .eq(json))
+  //     - Conflicto CAS 0 filas + reintento preserva evento concurrente
+  //     - Manejo estricto null vs []
+  //     - Lectura fallida no intenta escribir
+  //     - Estampado de estado_actual del servidor
+  //     - RPC inexistente (PGRST202) falla claro sin reintentos ni fallback
+  interface CapturedCall {
+    url: string;
+    method: string;
+    headers: Record<string, string>;
+    bodyText: string;
+  }
+
+  function crearFakeClient(
+    responder: (call: CapturedCall) => { status: number; body: unknown }
+  ) {
+    const calls: CapturedCall[] = [];
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const headersObj: Record<string, string> = {};
+      if (init?.headers) {
+        const h = new Headers(init.headers);
+        h.forEach((v, k) => {
+          headersObj[k.toLowerCase()] = v;
+        });
+      }
+      const bodyText = typeof init?.body === 'string' ? init.body : '';
+      const call: CapturedCall = { url, method, headers: headersObj, bodyText };
+      calls.push(call);
+      const res = responder(call);
+      return new Response(JSON.stringify(res.body), {
+        status: res.status,
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+    const client = createClient('https://fake-cas-test.supabase.co', 'fake-anon-key', {
+      auth: { persistSession: false, autoRefreshToken: false },
+      global: { fetch: fakeFetch },
+    });
+    return { client, calls, store: crearSupabaseHistorialStore(client) };
+  }
+
+  // 10a. Historial sintético > 300 KB por POST RPC con URL y headers limpios
+  const historialGrande: StateHistoryItem[] = [];
+  for (let i = 0; i < 950; i++) {
+    historialGrande.push({
+      estado: i % 2 === 0 ? 'ENTREGADO_QF' : 'CORREGIDA_PENDIENTE_VERIFICACION',
+      fecha: '2026-12-09',
+      hora: '10:00:00',
+      usuario: `usuario_sintetico_${i}`,
+      tipo_evento: 'evaluacion_ia',
+      evaluacion_ia: {
+        version: 1,
+        estado_ia: 'pendiente_revision',
+        origen: 'adjunto_documento',
+        documentos_fingerprint: `fp_${i}_${'a'.repeat(40)}`,
+        puntaje: null,
+        alerta_qf: false,
+        fecha_evento: '2026-12-09',
+        hora_evento: '10:00:00',
+        usuario_evento: `usuario_sintetico_${i}`,
+        resumen_motivo: `Motivo sintético de volumen controlado número ${i}: ${'x'.repeat(160)}`,
+      },
+    });
+  }
+  const bytesHistorialGrande = Buffer.byteLength(JSON.stringify(historialGrande), 'utf8');
+  assert.ok(bytesHistorialGrande > 300_000, `Se esperaba >300KB, obtenido ${bytesHistorialGrande}`);
+
+  let estadoDbGrande: {
+    id_registro: string;
+    estado_actual: RegistroError['estado_actual'];
+    historial_estados: StateHistoryItem[];
+  } = {
+    id_registro: exp.id_registro,
+    estado_actual: 'CORREGIDA_PENDIENTE_VERIFICACION',
+    historial_estados: JSON.parse(JSON.stringify(historialGrande)),
+  };
+
+  const simGrande = crearFakeClient((call) => {
+    const u = new URL(call.url);
+    if (call.method === 'GET' && u.pathname.endsWith('/rest/v1/registros_error')) {
+      return { status: 200, body: estadoDbGrande };
+    }
+    if (call.method === 'POST' && u.pathname.endsWith('/rest/v1/rpc/append_evento_ia_cas')) {
+      const parsed = JSON.parse(call.bodyText) as {
+        p_id_registro: string;
+        p_historial_esperado: StateHistoryItem[] | null;
+        p_nuevo_evento: StateHistoryItem;
+      };
+      if (
+        JSON.stringify(parsed.p_historial_esperado) !==
+        JSON.stringify(estadoDbGrande.historial_estados)
+      ) {
+        return { status: 200, body: [] };
+      }
+      // Servidor estampa su estado_actual real ignorando el estado previo del cliente
+      const eventoEstampado: StateHistoryItem = {
+        ...parsed.p_nuevo_evento,
+        estado: estadoDbGrande.estado_actual,
+        tipo_evento: 'evaluacion_ia',
+      };
+      estadoDbGrande = {
+        ...estadoDbGrande,
+        historial_estados: [...estadoDbGrande.historial_estados, eventoEstampado],
+      };
+      return { status: 200, body: [estadoDbGrande] };
+    }
+    throw new Error(`Llamada HTTP inesperada: ${call.method} ${call.url}`);
+  });
+
+  const eventoNuevoGrande = construirEventoIA(
+    { ...exp, estado_actual: 'ENTREGADO_QF' },
+    'qf_test',
+    {
+      estado_ia: 'evaluado_sin_senal',
+      origen: 'evaluacion_qf',
+      documentos_fingerprint: 'fp_nuevo_grande',
+      puntaje: 0.111222,
+      alerta_qf: false,
+      resumen_motivo: 'Evaluación sintética sobre expediente extenso',
+    }
+  );
+
+  const resGrande = await appendEventoIA(exp.id_registro, eventoNuevoGrande, simGrande.store);
+  assert.equal(resGrande.ok, true);
+  assert.equal(resGrande.estadoActualServidor, 'CORREGIDA_PENDIENTE_VERIFICACION');
+  assert.equal(resGrande.eventoGuardado?.estado, 'CORREGIDA_PENDIENTE_VERIFICACION');
+  assert.equal(resGrande.historialActualizado?.length, historialGrande.length + 1);
+
+  const rpcCallsGrande = simGrande.calls.filter((c) =>
+    c.url.includes('/rest/v1/rpc/append_evento_ia_cas')
+  );
+  assert.equal(rpcCallsGrande.length, 1);
+  const rpcCall = rpcCallsGrande[0];
+  assert.equal(rpcCall.method, 'POST');
+  assert.ok(rpcCall.url.length < 150, `URL RPC demasiado larga: ${rpcCall.url.length}`);
+  assert.equal(new URL(rpcCall.url).search, '');
+  assert.equal(rpcCall.url.includes('historial_estados'), false);
+  const headersStr = JSON.stringify(rpcCall.headers);
+  assert.ok(headersStr.length < 512, `Headers demasiado grandes: ${headersStr.length}`);
+  assert.equal(headersStr.includes('Motivo sintético'), false);
+  assert.ok(Buffer.byteLength(rpcCall.bodyText, 'utf8') > 300_000);
+  const rpcBody = JSON.parse(rpcCall.bodyText);
+  assert.equal(rpcBody.p_id_registro, exp.id_registro);
+  assert.equal(rpcBody.p_historial_esperado.length, historialGrande.length);
+  assert.equal(rpcBody.p_nuevo_evento.evaluacion_ia.documentos_fingerprint, 'fp_nuevo_grande');
+
+  // 10b. null vs [] + conflicto CAS 0 filas + reintento que preserva evento concurrente
+  let servidorNullVsArr: {
+    id_registro: string;
+    estado_actual: RegistroError['estado_actual'];
+    historial_estados: StateHistoryItem[] | null;
+  } = {
+    id_registro: exp.id_registro,
+    estado_actual: 'ENTREGADO_QF',
+    historial_estados: null,
+  };
+  let pasoNull = 0;
+  const payloadsEsperadosVistos: Array<StateHistoryItem[] | null> = [];
+  const simNull = crearFakeClient((call) => {
+    const u = new URL(call.url);
+    if (call.method === 'GET' && u.pathname.endsWith('/rest/v1/registros_error')) {
+      return { status: 200, body: servidorNullVsArr };
+    }
+    if (call.method === 'POST' && u.pathname.endsWith('/rest/v1/rpc/append_evento_ia_cas')) {
+      const parsed = JSON.parse(call.bodyText) as {
+        p_historial_esperado: StateHistoryItem[] | null;
+        p_nuevo_evento: StateHistoryItem;
+      };
+      payloadsEsperadosVistos.push(parsed.p_historial_esperado);
+      if (pasoNull === 0) {
+        pasoNull = 1;
+        // Otro actor inicializó [] y registró un cambio concurrente antes de nuestro RPC
+        servidorNullVsArr = {
+          id_registro: exp.id_registro,
+          estado_actual: 'CORREGIDA_PENDIENTE_VERIFICACION',
+          historial_estados: [
+            {
+              estado: 'CORREGIDA_PENDIENTE_VERIFICACION',
+              fecha: '2026-12-10',
+              hora: '08:00:00',
+              usuario: 'corrector_concurrente',
+            },
+          ],
+        };
+        return { status: 200, body: [] };
+      }
+      if (
+        JSON.stringify(parsed.p_historial_esperado) !==
+        JSON.stringify(servidorNullVsArr.historial_estados)
+      ) {
+        return { status: 200, body: [] };
+      }
+      const estampado: StateHistoryItem = {
+        ...parsed.p_nuevo_evento,
+        estado: servidorNullVsArr.estado_actual,
+        tipo_evento: 'evaluacion_ia',
+      };
+      servidorNullVsArr = {
+        ...servidorNullVsArr,
+        historial_estados: [...(servidorNullVsArr.historial_estados ?? []), estampado],
+      };
+      return { status: 200, body: [servidorNullVsArr] };
+    }
+    throw new Error(`Llamada inesperada: ${call.method} ${call.url}`);
+  });
+
+  const resNullCas = await appendEventoIA(exp.id_registro, eventoPendiente, simNull.store);
+  assert.equal(resNullCas.ok, true);
+  assert.equal(resNullCas.intentos, 2);
+  assert.equal(payloadsEsperadosVistos[0], null);
+  assert.equal(Array.isArray(payloadsEsperadosVistos[1]), true);
+  assert.equal(resNullCas.historialActualizado?.length, 2);
+  assert.equal(resNullCas.estadoActualServidor, 'CORREGIDA_PENDIENTE_VERIFICACION');
+  assert.equal(resNullCas.eventoGuardado?.estado, 'CORREGIDA_PENDIENTE_VERIFICACION');
+
+  // 10c. Fallo de lectura aborta antes de invocar la RPC
+  const simLecturaError = crearFakeClient((call) => {
+    const u = new URL(call.url);
+    if (call.method === 'GET') {
+      return { status: 500, body: { message: 'Error de lectura simulado' } };
+    }
+    throw new Error(`No debió escribir tras lectura fallida: ${call.method} ${u.pathname}`);
+  });
+  const resLecturaError = await appendEventoIA(
+    exp.id_registro,
+    eventoPendiente,
+    simLecturaError.store
+  );
+  assert.equal(resLecturaError.ok, false);
+  assert.equal(
+    simLecturaError.calls.filter((c) => c.method === 'POST').length,
+    0
+  );
+
+  // 10d. RPC inexistente (PGRST202) -> mensaje claro sin reintentos ni fallback .eq(json)
+  const simFaltaRpc = crearFakeClient((call) => {
+    const u = new URL(call.url);
+    if (call.method === 'GET') {
+      return {
+        status: 200,
+        body: {
+          id_registro: exp.id_registro,
+          estado_actual: 'ENTREGADO_QF',
+          historial_estados: [],
+        },
+      };
+    }
+    if (call.method === 'POST' && u.pathname.endsWith('/rest/v1/rpc/append_evento_ia_cas')) {
+      return {
+        status: 404,
+        body: {
+          code: 'PGRST202',
+          message: 'Could not find the function public.append_evento_ia_cas in the schema cache',
+        },
+      };
+    }
+    throw new Error(`Fallback prohibido ejecutado: ${call.method} ${call.url}`);
+  });
+
+  const resFaltaRpc = await appendEventoIA(exp.id_registro, eventoPendiente, simFaltaRpc.store);
+  assert.equal(resFaltaRpc.ok, false);
+  assert.equal(resFaltaRpc.mensaje, MENSAJE_FALTA_RPC_IA);
+  assert.equal(resFaltaRpc.intentos, 1);
+  assert.equal(
+    simFaltaRpc.calls.filter((c) => c.method === 'PATCH').length,
+    0
+  );
+  assert.equal(
+    simFaltaRpc.calls.filter((c) => c.url.includes('/rest/v1/rpc/append_evento_ia_cas')).length,
+    1
+  );
+
   console.log(
     JSON.stringify({
       ok: true,
-      testsPassed: 9,
+      testsPassed: 10,
       demoScore: Number(resDemoQF.puntaje.toFixed(6)),
       narrativeScore: Number(evalNarrativa.puntaje.toFixed(6)),
       casHistoryCount: filaServidor.historial_estados.length,
+      largePayloadBytes: bytesHistorialGrande,
     })
   );
 }

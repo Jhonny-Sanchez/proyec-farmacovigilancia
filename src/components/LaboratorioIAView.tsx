@@ -23,6 +23,7 @@ import {
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   XCircle,
 } from 'lucide-react';
 import { puntuar, verificarPaquete } from '../lib/motor_neutropenia.mjs';
@@ -316,6 +317,11 @@ export default function LaboratorioIAView({
   const [extraccionPdf, setExtraccionPdf] = useState<ResultadoExtraccionPdf | null>(null);
   const [pdfRevisadoConfirmado, setPdfRevisadoConfirmado] = useState(false);
 
+  // Explicación académica con Gemini únicamente sobre resultados sintéticos (nunca con expedientes reales)
+  const [cargandoExplicacionGemini, setCargandoExplicacionGemini] = useState(false);
+  const [explicacionGemini, setExplicacionGemini] = useState<string | null>(null);
+  const [errorExplicacionGemini, setErrorExplicacionGemini] = useState<string | null>(null);
+
   const cargarYVerificarPaquete = useCallback(async (signal?: AbortSignal) => {
     setEstadoPaquete('verificando');
     setErrorVerificacion(null);
@@ -329,6 +335,8 @@ export default function LaboratorioIAView({
     setExtraccionPdf(null);
     setPdfRevisadoConfirmado(false);
     setResultadoExperimental(null);
+    setExplicacionGemini(null);
+    setErrorExplicacionGemini(null);
     setErrorFormulario(null);
 
     try {
@@ -606,6 +614,8 @@ export default function LaboratorioIAView({
     setOrigenFormulario({ tipo: 'manual' });
     setErrorFormulario(null);
     setResultadoExperimental(null);
+    setExplicacionGemini(null);
+    setErrorExplicacionGemini(null);
 
     if (expedienteActivo) {
       // Editar cualquier variable invalida el puntaje previo y la confirmación QF
@@ -661,6 +671,8 @@ export default function LaboratorioIAView({
     setOrigenFormulario({ tipo: 'manual' });
     setErrorFormulario(null);
     setResultadoExperimental(null);
+    setExplicacionGemini(null);
+    setErrorExplicacionGemini(null);
     if (expedienteActivo) {
       setConfirmacionDatosQF(false);
       setResultadoExpedienteLocal(null);
@@ -714,6 +726,8 @@ export default function LaboratorioIAView({
     setOrigenFormulario({ tipo: 'test_vector' });
     setErrorFormulario(null);
     setResultadoExperimental(null);
+    setExplicacionGemini(null);
+    setErrorExplicacionGemini(null);
   };
 
   const manejarDescargarPdfDemo = () => {
@@ -738,6 +752,8 @@ export default function LaboratorioIAView({
     setOrigenFormulario({ tipo: 'manual' });
     setErrorFormulario(null);
     setResultadoExperimental(null);
+    setExplicacionGemini(null);
+    setErrorExplicacionGemini(null);
 
     try {
       const resultado = await extraerYParsearArchivoPdf(archivo, paqueteModelo);
@@ -802,6 +818,8 @@ export default function LaboratorioIAView({
     });
     setErrorFormulario(null);
     setResultadoExperimental(null);
+    setExplicacionGemini(null);
+    setErrorExplicacionGemini(null);
   };
 
   const manejarCalcularPuntaje = (e: React.FormEvent) => {
@@ -899,13 +917,71 @@ export default function LaboratorioIAView({
         comparacionPruebaTecnica,
         verificacionPdf,
       });
+      setExplicacionGemini(null);
+      setErrorExplicacionGemini(null);
     } catch (err) {
       setResultadoExperimental(null);
+      setExplicacionGemini(null);
+      setErrorExplicacionGemini(null);
       setErrorFormulario(
         err instanceof Error
           ? err.message
           : 'No fue posible calcular el puntaje experimental con los datos ingresados.'
       );
+    }
+  };
+
+  const solicitarExplicacionGeminiSintetica = async () => {
+    if (expedienteActivo || !resultadoExperimental || cargandoExplicacionGemini) return;
+
+    setCargandoExplicacionGemini(true);
+    setErrorExplicacionGemini(null);
+
+    try {
+      const origenPayload =
+        origenFormulario.tipo === 'pdf'
+          ? 'pdf_sintetico'
+          : origenFormulario.tipo === 'test_vector'
+            ? 'test_vector'
+            : 'manual';
+
+      const resp = await fetch('/api/gemini/interpretar-experimento', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          puntaje: resultadoExperimental.puntaje,
+          umbralReferencia: UMBRAL_EXPERIMENTAL_DEFAULT,
+          camposIngresados: resultadoExperimental.camposIngresados,
+          totalCampos: resultadoExperimental.totalCampos,
+          camposImputados: resultadoExperimental.camposImputados.map((c) => ({
+            nombre: c.nombre,
+            tipoImputacion: c.tipoImputacion,
+          })),
+          origen: origenPayload,
+        }),
+      });
+
+      const payload = (await resp.json().catch(() => null)) as {
+        explicacion?: string;
+        error?: string;
+      } | null;
+
+      if (!resp.ok || !payload?.explicacion) {
+        throw new Error(
+          payload?.error ||
+            `No se pudo obtener respuesta de Gemini (HTTP ${resp.status}).`
+        );
+      }
+
+      setExplicacionGemini(payload.explicacion);
+    } catch (err) {
+      setErrorExplicacionGemini(
+        err instanceof Error
+          ? err.message
+          : 'No se pudo consultar el servicio de explicación con Gemini.'
+      );
+    } finally {
+      setCargandoExplicacionGemini(false);
     }
   };
 
@@ -3015,6 +3091,52 @@ export default function LaboratorioIAView({
                       </span>{' '}
                       campos (0 valores <code className="font-mono">null</code>).
                     </span>
+                  </div>
+                )}
+              </div>
+
+              {/* Interpretación académica opcional con Gemini (exclusiva de simulación sintética sin PII) */}
+              <div className="border-t border-[#1F2937] pt-3.5 space-y-2.5">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                  <p className="text-xs text-[#9CA3AF]">
+                    Interpretación educativa sobre métricas sintéticas y efecto de la imputación (sin datos clínicos ni identificadores).
+                  </p>
+                  <button
+                    id="ai-lab-gemini-explain-btn"
+                    type="button"
+                    onClick={() => void solicitarExplicacionGeminiSintetica()}
+                    disabled={cargandoExplicacionGemini}
+                    className="inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-lg bg-[#131B2E] hover:bg-[#1E293B] border border-[#22D3EE]/40 text-xs font-semibold text-[#22D3EE] transition disabled:opacity-50 whitespace-nowrap shrink-0"
+                  >
+                    {cargandoExplicacionGemini ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+                    )}
+                    {cargandoExplicacionGemini
+                      ? 'Consultando a Gemini…'
+                      : 'Explicar resultado sintético con Gemini'}
+                  </button>
+                </div>
+
+                {errorExplicacionGemini && (
+                  <div className="bg-red-950/35 border border-red-500/40 rounded-lg p-3 text-xs text-red-200 flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" aria-hidden="true" />
+                    <span>{errorExplicacionGemini}</span>
+                  </div>
+                )}
+
+                {explicacionGemini && (
+                  <div
+                    id="ai-lab-gemini-explanation"
+                    className="bg-[#131B2E] border border-[#22D3EE]/30 rounded-lg p-3.5 space-y-1.5"
+                  >
+                    <p className="text-[11px] font-semibold text-[#22D3EE]">
+                      Explicación educativa generada con Gemini (solo datos sintéticos)
+                    </p>
+                    <p className="text-xs text-[#E5E7EB] whitespace-pre-line leading-relaxed">
+                      {explicacionGemini}
+                    </p>
                   </div>
                 )}
               </div>

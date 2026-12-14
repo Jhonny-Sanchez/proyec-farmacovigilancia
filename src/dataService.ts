@@ -124,6 +124,25 @@ export async function existeRegistro(id: string): Promise<boolean> {
 
 // ============ AUDITORÍA Y EVENTOS IA (APPEND CON CAS) ============
 
+// Código de PostgREST cuando la función invocada no existe todavía.
+const FUNCION_INEXISTENTE = 'PGRST202';
+const FUNCION_SQL_INEXISTENTE = '42883';
+export const MENSAJE_FALTA_RPC_IA = 'Falta aplicar la actualización de guardado IA en Supabase';
+
+function esErrorFuncionRpcIAInexistente(
+  error?: { code?: string | null; message?: string | null } | null
+): boolean {
+  if (!error) return false;
+  if (error.code === FUNCION_INEXISTENTE || error.code === FUNCION_SQL_INEXISTENTE) {
+    return true;
+  }
+  const msg = error.message ?? '';
+  return (
+    /append_evento_ia_cas/i.test(msg) &&
+    /(could not find|does not exist|no existe|not found|schema cache)/i.test(msg)
+  );
+}
+
 export interface RegistroHistorialStore {
   leerHistorial(idRegistro: string): Promise<{
     data: {
@@ -131,7 +150,7 @@ export interface RegistroHistorialStore {
       estado_actual: ErrorStatus;
       historial_estados: StateHistoryItem[] | null;
     } | null;
-    error?: { message: string } | null;
+    error?: { message: string; code?: string } | null;
   }>;
   actualizarHistorialSiCoincide(
     idRegistro: string,
@@ -143,7 +162,7 @@ export interface RegistroHistorialStore {
       estado_actual: ErrorStatus;
       historial_estados: StateHistoryItem[];
     }> | null;
-    error?: { message: string } | null;
+    error?: { message: string; code?: string } | null;
   }>;
 }
 
@@ -156,45 +175,80 @@ export interface AppendEventoIAResult {
   intentos?: number;
 }
 
-const supabaseHistorialStore: RegistroHistorialStore = {
-  async leerHistorial(idRegistro) {
-    const { data, error } = await supabase
-      .from('registros_error')
-      .select('id_registro, estado_actual, historial_estados')
-      .eq('id_registro', idRegistro)
-      .maybeSingle();
-    return {
-      data: data as {
-        id_registro: string;
-        estado_actual: ErrorStatus;
-        historial_estados: StateHistoryItem[] | null;
-      } | null,
-      error: error ? { message: error.message } : null,
-    };
-  },
-  async actualizarHistorialSiCoincide(idRegistro, historialEsperado, historialNuevo) {
-    let query = supabase
-      .from('registros_error')
-      .update({ historial_estados: historialNuevo })
-      .eq('id_registro', idRegistro);
+export type SupabaseClienteHistorialRpc = Pick<typeof supabase, 'from' | 'rpc'>;
 
-    if (historialEsperado === null) {
-      query = query.is('historial_estados', null);
-    } else {
-      query = query.eq('historial_estados', JSON.stringify(historialEsperado));
-    }
+export function crearSupabaseHistorialStore(
+  cliente: SupabaseClienteHistorialRpc = supabase
+): RegistroHistorialStore {
+  return {
+    async leerHistorial(idRegistro) {
+      const { data, error } = await cliente
+        .from('registros_error')
+        .select('id_registro, estado_actual, historial_estados')
+        .eq('id_registro', idRegistro)
+        .maybeSingle();
+      return {
+        data: data as {
+          id_registro: string;
+          estado_actual: ErrorStatus;
+          historial_estados: StateHistoryItem[] | null;
+        } | null,
+        error: error ? { message: error.message, code: error.code } : null,
+      };
+    },
+    async actualizarHistorialSiCoincide(idRegistro, historialEsperado, historialNuevo) {
+      const nuevoEvento = historialNuevo[historialNuevo.length - 1];
+      if (
+        !nuevoEvento ||
+        typeof nuevoEvento !== 'object' ||
+        nuevoEvento.tipo_evento !== 'evaluacion_ia' ||
+        !nuevoEvento.evaluacion_ia ||
+        typeof nuevoEvento.evaluacion_ia !== 'object'
+      ) {
+        return {
+          data: null,
+          error: {
+            message: 'El evento debe incluir tipo_evento="evaluacion_ia" y metadatos evaluacion_ia.',
+          },
+        };
+      }
 
-    const { data, error } = await query.select('id_registro, estado_actual, historial_estados');
-    return {
-      data: data as Array<{
-        id_registro: string;
-        estado_actual: ErrorStatus;
-        historial_estados: StateHistoryItem[];
-      }> | null,
-      error: error ? { message: error.message } : null,
-    };
-  },
-};
+      const { data, error } = await cliente.rpc('append_evento_ia_cas', {
+        p_id_registro: idRegistro,
+        p_historial_esperado: historialEsperado,
+        p_nuevo_evento: nuevoEvento,
+      });
+
+      if (error) {
+        if (esErrorFuncionRpcIAInexistente(error)) {
+          return {
+            data: null,
+            error: {
+              message: MENSAJE_FALTA_RPC_IA,
+              code: error.code || FUNCION_INEXISTENTE,
+            },
+          };
+        }
+        return {
+          data: null,
+          error: { message: error.message, code: error.code },
+        };
+      }
+
+      const filas = Array.isArray(data) ? data : data ? [data] : [];
+      return {
+        data: filas as Array<{
+          id_registro: string;
+          estado_actual: ErrorStatus;
+          historial_estados: StateHistoryItem[];
+        }>,
+        error: null,
+      };
+    },
+  };
+}
+
+const supabaseHistorialStore = crearSupabaseHistorialStore(supabase);
 
 function esMismoEventoIA(a: StateHistoryItem | null, b: StateHistoryItem): boolean {
   if (!a || a.tipo_evento !== 'evaluacion_ia' || b.tipo_evento !== 'evaluacion_ia') return false;
@@ -252,6 +306,18 @@ export async function appendEventoIA(
       };
     }
 
+    if (
+      lectura.data.historial_estados !== null &&
+      !Array.isArray(lectura.data.historial_estados)
+    ) {
+      return {
+        ok: false,
+        mensaje:
+          'Error al guardar evaluación IA en historial_estados: el historial vigente en el servidor no tiene formato de arreglo válido.',
+        intentos: intento,
+      };
+    }
+
     const historialVigente = Array.isArray(lectura.data.historial_estados)
       ? lectura.data.historial_estados
       : [];
@@ -286,6 +352,16 @@ export async function appendEventoIA(
     );
 
     if (actualizacion.error) {
+      if (
+        esErrorFuncionRpcIAInexistente(actualizacion.error) ||
+        actualizacion.error.message === MENSAJE_FALTA_RPC_IA
+      ) {
+        return {
+          ok: false,
+          mensaje: MENSAJE_FALTA_RPC_IA,
+          intentos: intento,
+        };
+      }
       return {
         ok: false,
         mensaje: `Error al guardar evaluación IA en historial_estados: ${actualizacion.error.message}`,
@@ -295,17 +371,27 @@ export async function appendEventoIA(
 
     if (actualizacion.data && actualizacion.data.length > 0) {
       const filaConfirmada = actualizacion.data[0];
+      if (!Array.isArray(filaConfirmada.historial_estados)) {
+        return {
+          ok: false,
+          mensaje:
+            'Error al guardar evaluación IA en historial_estados: el servidor no devolvió un arreglo historial_estados confirmado.',
+          intentos: intento,
+        };
+      }
+      const historialConfirmado = filaConfirmada.historial_estados;
+      const eventoConfirmado =
+        obtenerUltimoEventoIA(historialConfirmado) ??
+        historialConfirmado[historialConfirmado.length - 1];
       return {
         ok: true,
         estadoActualServidor: filaConfirmada.estado_actual,
-        historialActualizado: Array.isArray(filaConfirmada.historial_estados)
-          ? filaConfirmada.historial_estados
-          : siguienteHistorial,
-        eventoGuardado: eventoNormalizado,
+        historialActualizado: historialConfirmado,
+        eventoGuardado: eventoConfirmado,
         intentos: intento,
       };
     }
-    // 0 filas afectadas: hubo actualización concurrente entre SELECT y UPDATE; reintentar.
+    // 0 filas afectadas: hubo actualización concurrente entre lectura y RPC; reintentar.
   }
 
   return {
@@ -500,9 +586,6 @@ export async function seedUsuarios(iniciales: Usuario[]) {
 // a nadie fuera del sistema durante la transición.
 
 let soporteClaves: Promise<boolean> | null = null;
-
-// Código de PostgREST cuando la función invocada no existe todavía.
-const FUNCION_INEXISTENTE = 'PGRST202';
 
 export function soportaClavesSeguras(): Promise<boolean> {
   if (!soporteClaves) {
