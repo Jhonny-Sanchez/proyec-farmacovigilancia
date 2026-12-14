@@ -20,7 +20,7 @@ export const MENSAJE_PDF_SIN_TEXTO_OCR = 'Se requiere OCR; esta demo admite PDF 
  * Nota: documenta codificaciones/unidades del conjunto fuente; no implica validación clínica.
  */
 export const DATA_DICTIONARY_MENDELEY_REF =
-  'data_dictionary.csv (Mendeley Data DOI: 10.17632/jzsrvtbwsn.1, SHA256: 79f877a422bf8dc8910c8af3a12af30b1916ab4739f5ebbb374f4070401c9a0b)';
+  'diccionario de datos de origen (Mendeley Data DOI: 10.17632/jzsrvtbwsn.1, SHA256: 79f877a422bf8dc8910c8af3a12af30b1916ab4739f5ebbb374f4070401c9a0b)';
 
 export type EstadoVariablePdf =
   | 'extraido'
@@ -346,11 +346,11 @@ const REGEX_CANDIDATO_ECOG_SIMPLE =
 const REGEX_CANDIDATO_LDH_SIMPLE =
   /^ldh(?:\s*(?:serica|sérica|basal|total))?(?:\s*\([^)]*\))?\s*(?::|=|\s)\s*([+-]?(?:\d+[.,]?\d*|[.,]\d+))(?:\s*(?:u\/l|ui\/l|iu\/l))?$/i;
 
-// Códigos documentados por data_dictionary.csv (Mendeley DOI 10.17632/jzsrvtbwsn.1)
-const COD_YES_NO = '1=yes, 2=no (data_dictionary.csv, Mendeley DOI 10.17632/jzsrvtbwsn.1)';
-const COD_GENDER = '1=male, 2=female (data_dictionary.csv, Mendeley DOI 10.17632/jzsrvtbwsn.1)';
+// Códigos documentados por el diccionario de datos original (Mendeley DOI 10.17632/jzsrvtbwsn.1)
+const COD_YES_NO = '1 = Sí, 2 = No (diccionario Mendeley DOI 10.17632/jzsrvtbwsn.1)';
+const COD_GENDER = '1 = Masculino, 2 = Femenino (diccionario Mendeley DOI 10.17632/jzsrvtbwsn.1)';
 const COD_EBV =
-  '1=positive, 2=negative, NA=not tested (data_dictionary.csv, Mendeley DOI 10.17632/jzsrvtbwsn.1)';
+  '1 = Positivo, 2 = Negativo, NA = No realizado (diccionario Mendeley DOI 10.17632/jzsrvtbwsn.1)';
 
 function normalizarNumeroDecimalStr(raw: string): number | null {
   let s = raw.trim().replace(/\s+/g, '');
@@ -1423,7 +1423,7 @@ function extraerCandidatosDeUnidadClinica(
           valorRaw: negPrev ? '2' : cm >= 5 ? '1' : '2',
           origenTipo: metodo,
           valorOriginal: `${mTamMasa[1]} cm`,
-          codigoDiccionario: `${COD_YES_NO}; bulky >= 5 cm`,
+          codigoDiccionario: `${COD_YES_NO}; masa tumoral ≥ 5 cm`,
           evidenciaContexto: 'Medición tumoral basal',
         });
       }
@@ -1436,7 +1436,7 @@ function extraerCandidatosDeUnidadClinica(
         registrarMotivoFaltante(
           motivosPorCol,
           colBulky,
-          'Enfermedad voluminosa (bulky) reportada como desconocida o pendiente; se conserva null.'
+          'Enfermedad voluminosa reportada como desconocida o pendiente; se conserva sin dato.'
         );
       } else {
         const negPrev = evaluarNegacionEnContexto(previo, false);
@@ -1445,7 +1445,7 @@ function extraerCandidatosDeUnidadClinica(
           colName: colBulky,
           valorRaw: val,
           origenTipo: metodo,
-          codigoDiccionario: `${COD_YES_NO}; bulky >= 5 cm`,
+          codigoDiccionario: `${COD_YES_NO}; masa tumoral ≥ 5 cm`,
           evidenciaContexto: 'Estadificación basal',
         });
       }
@@ -2205,8 +2205,8 @@ function aplicarDerivacionesPostExtraccion(
   ) {
     const derivado = filaNadir.valor < 0.5 ? 1 : 2;
     const fuenteNadir = filaNadir.fuentes?.[0];
-    const explicacion = `Derivado de anc_nadir_cycle1 = ${filaNadir.valor} x10^9/L (${
-      filaNadir.valor < 0.5 ? '< 0.5 => 1 (yes)' : '>= 0.5 => 2 (no)'
+    const explicacion = `Derivado de neutrófilos nadir ciclo 1 = ${filaNadir.valor} ×10^9/L (${
+      filaNadir.valor < 0.5 ? '< 0,5 => 1 (Sí)' : '≥ 0,5 => 2 (No)'
     }) conforme a ${DATA_DICTIONARY_MENDELEY_REF}.`;
 
     registrarCoincidenciaEnFila(
@@ -2218,12 +2218,12 @@ function aplicarDerivacionesPostExtraccion(
         valorRaw: String(derivado),
         origenTipo: 'candidato_derivado',
         valorOriginal: filaNadir.valor,
-        unidadOriginal: filaNadir.unidadOriginal ?? 'x10^9/L',
+        unidadOriginal: filaNadir.unidadOriginal ?? '×10^9/L',
         unidadNormalizada: 'x10^9/L',
         notaConversion: explicacion,
         codigoDiccionario: COD_YES_NO,
-        evidenciaContexto: 'Cálculo derivado de ANC nadir ciclo 1',
-        fragmentoOverride: `Derivado desde anc_nadir_cycle1 (${filaNadir.valor} x10^9/L)`,
+        evidenciaContexto: 'Cálculo derivado de neutrófilos nadir (ciclo 1)',
+        fragmentoOverride: `Derivado desde neutrófilos nadir ciclo 1 (${filaNadir.valor} ×10^9/L)`,
       },
       filaNadir.pagina ?? 1,
       filaNadir.fragmentoFuente ?? '',
@@ -2245,7 +2245,7 @@ function asignarMotivosFaltantesFinales(
   for (const fila of filas) {
     if (fila.estado !== 'faltante') continue;
     fila.motivoFaltante =
-      motivosPorCol.get(fila.nombre) ?? 'No documentado en los PDF analizados; se conserva null.';
+      motivosPorCol.get(fila.nombre) ?? 'No documentado en los PDF analizados; se conserva sin dato.';
   }
 }
 

@@ -19,8 +19,10 @@ import {
   FlaskConical,
   Info,
   Loader2,
+  Plug,
   RefreshCw,
   RotateCcw,
+  Server,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
@@ -52,6 +54,10 @@ import {
   ejecutarEvaluacionExpedienteConfirmada,
   puedeRolEvaluarYGuardarIA,
 } from '../lib/iaEvaluacionUtils';
+import {
+  obtenerDescripcionParametroEs,
+  traducirValorParametroEs,
+} from '../lib/modeloNeutropeniaEs';
 import {
   STATUS_CONFIGS,
   type AlcanceEvaluacionIA,
@@ -199,6 +205,9 @@ type EstadoCargaPaquete = 'verificando' | 'listo' | 'error';
 
 interface CampoFormularioDefinicion {
   nombre: string;
+  etiquetaEs: string;
+  unidadEs: string;
+  ayudaEs: string;
   orden: number;
   esCategorico: boolean;
   indiceCategorico: number;
@@ -207,6 +216,67 @@ interface CampoFormularioDefinicion {
   valorImputado: string | number;
   tipoDato: 'número' | 'texto';
 }
+
+type ProveedorIAId = 'gemini' | 'openai' | 'anthropic' | 'deepseek' | 'compatible';
+
+interface ProveedorIACatalogo {
+  id: ProveedorIAId;
+  nombre: string;
+  empresa: string;
+  modeloPorDefecto: string;
+  variableSecreto: string;
+  variablesOpcionales: string[];
+  descripcionEs: string;
+}
+
+const PROVEEDORES_IA_CATALOGO_DEFAULT: ProveedorIACatalogo[] = [
+  {
+    id: 'gemini',
+    nombre: 'Google Gemini',
+    empresa: 'Google',
+    modeloPorDefecto: 'gemini-4-hydrogen',
+    variableSecreto: 'GEMINI_API_KEY',
+    variablesOpcionales: [],
+    descripcionEs: 'Modelos Gemini conectados mediante el SDK oficial en el servidor.',
+  },
+  {
+    id: 'openai',
+    nombre: 'OpenAI',
+    empresa: 'OpenAI',
+    modeloPorDefecto: 'gpt-4o-mini',
+    variableSecreto: 'OPENAI_API_KEY',
+    variablesOpcionales: ['OPENAI_MODEL'],
+    descripcionEs: 'Modelos GPT de OpenAI conectados por ruta segura en el servidor.',
+  },
+  {
+    id: 'anthropic',
+    nombre: 'Anthropic Claude',
+    empresa: 'Anthropic',
+    modeloPorDefecto: 'claude-3-5-haiku-latest',
+    variableSecreto: 'ANTHROPIC_API_KEY',
+    variablesOpcionales: ['ANTHROPIC_MODEL'],
+    descripcionEs: 'Modelos Claude de Anthropic conectados desde el servidor.',
+  },
+  {
+    id: 'deepseek',
+    nombre: 'DeepSeek',
+    empresa: 'DeepSeek',
+    modeloPorDefecto: 'deepseek-chat',
+    variableSecreto: 'DEEPSEEK_API_KEY',
+    variablesOpcionales: ['DEEPSEEK_MODEL'],
+    descripcionEs: 'Modelos DeepSeek conectados desde el servidor.',
+  },
+  {
+    id: 'compatible',
+    nombre: 'Proveedor compatible con OpenAI',
+    empresa: 'Groq / Mistral / OpenRouter / Otros',
+    modeloPorDefecto: 'llama-3.3-70b-versatile',
+    variableSecreto: 'AI_COMPATIBLE_API_KEY',
+    variablesOpcionales: ['AI_COMPATIBLE_BASE_URL', 'AI_COMPATIBLE_MODEL'],
+    descripcionEs:
+      'Cualquier API externa compatible con el estándar Chat Completions usando HTTPS público.',
+  },
+];
 
 interface ComparacionPruebaTecnica {
   referencia: number;
@@ -238,10 +308,13 @@ interface ResultadoCalculoExperimental {
   verificacionPdf: VerificacionImportacionPdf | null;
 }
 
-function formatearValorJSON(valor: string | number): string {
+function formatearValorJSON(valor: string | number, nombreCampo?: string): string {
+  if (nombreCampo) {
+    return traducirValorParametroEs(nombreCampo, valor);
+  }
   if (typeof valor === 'string') {
     if (valor !== valor.trim()) {
-      return `"${valor}" (incluye espacio final)`;
+      return `"${valor}" (incluye espacio técnico final)`;
     }
     return valor;
   }
@@ -317,9 +390,18 @@ export default function LaboratorioIAView({
   const [extraccionPdf, setExtraccionPdf] = useState<ResultadoExtraccionPdf | null>(null);
   const [pdfRevisadoConfirmado, setPdfRevisadoConfirmado] = useState(false);
 
-  // Explicación académica con Gemini únicamente sobre resultados sintéticos (nunca con expedientes reales)
+  // Módulo de conexión de proveedores externos de IA (exclusivo para simulaciones sintéticas sin datos clínicos)
+  const [proveedoresIA, setProveedoresIA] = useState<ProveedorIACatalogo[]>(
+    PROVEEDORES_IA_CATALOGO_DEFAULT
+  );
+  const [proveedorIASeleccionado, setProveedorIASeleccionado] = useState<ProveedorIAId>('gemini');
+  const [modeloIAPersonalizado, setModeloIAPersonalizado] = useState('');
   const [cargandoExplicacionGemini, setCargandoExplicacionGemini] = useState(false);
-  const [explicacionGemini, setExplicacionGemini] = useState<string | null>(null);
+  const [explicacionGemini, setExplicacionGemini] = useState<{
+    proveedor: string;
+    modelo: string;
+    texto: string;
+  } | null>(null);
   const [errorExplicacionGemini, setErrorExplicacionGemini] = useState<string | null>(null);
 
   const cargarYVerificarPaquete = useCallback(async (signal?: AbortSignal) => {
@@ -389,11 +471,36 @@ export default function LaboratorioIAView({
     return () => controller.abort();
   }, [cargarYVerificarPaquete]);
 
+  useEffect(() => {
+    if (expedienteActivo) return;
+    const controller = new AbortController();
+    fetch('/api/ia/proveedores', { signal: controller.signal })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { proveedores?: ProveedorIACatalogo[] } | null) => {
+        if (Array.isArray(data?.proveedores) && data.proveedores.length > 0) {
+          setProveedoresIA(data.proveedores);
+        }
+      })
+      .catch(() => {
+        // Conserva catálogo base si el entorno es estático
+      });
+    return () => controller.abort();
+  }, [expedienteActivo]);
+
+  const proveedorActual = useMemo(
+    () =>
+      proveedoresIA.find((p) => p.id === proveedorIASeleccionado) ??
+      proveedoresIA[0] ??
+      PROVEEDORES_IA_CATALOGO_DEFAULT[0],
+    [proveedoresIA, proveedorIASeleccionado]
+  );
+
   const camposFormulario = useMemo<CampoFormularioDefinicion[]>(() => {
     if (!paqueteModelo) return [];
     const pp = paqueteModelo.preprocessor;
 
     return paqueteModelo.input_columns.map((nombre, orden) => {
+      const descEs = obtenerDescripcionParametroEs(nombre);
       const indiceCategorico = pp.categorical.indexOf(nombre);
       if (indiceCategorico !== -1) {
         const categorias = pp.categories[indiceCategorico] ?? [];
@@ -401,6 +508,9 @@ export default function LaboratorioIAView({
           categorias.length > 0 && categorias.every((c) => typeof c === 'number');
         return {
           nombre,
+          etiquetaEs: descEs.etiquetaEs,
+          unidadEs: descEs.unidadEs,
+          ayudaEs: descEs.ayudaEs,
           orden,
           esCategorico: true,
           indiceCategorico,
@@ -414,6 +524,9 @@ export default function LaboratorioIAView({
       const indiceNumerico = pp.numeric.indexOf(nombre);
       return {
         nombre,
+        etiquetaEs: descEs.etiquetaEs,
+        unidadEs: descEs.unidadEs,
+        ayudaEs: descEs.ayudaEs,
         orden,
         esCategorico: false,
         indiceCategorico: -1,
@@ -686,7 +799,7 @@ export default function LaboratorioIAView({
     if (!formularioHabilitado || !paqueteModelo) return;
     const casoReferencia = paqueteModelo.test_vectors?.[0];
     if (!casoReferencia) {
-      setErrorFormulario('No se encontró test_vectors[0] en el paquete del modelo.');
+      setErrorFormulario('No se encontró el caso de referencia técnica en el paquete del modelo.');
       return;
     }
 
@@ -702,7 +815,7 @@ export default function LaboratorioIAView({
           const indiceExacto = campo.categorias.findIndex((cat) => cat === valor);
           if (indiceExacto === -1) {
             setErrorFormulario(
-              `El valor de referencia en "${campo.nombre}" no coincide con las categorías del preprocesador.`
+              `El valor de referencia en "${campo.etiquetaEs}" no coincide con las categorías del preprocesador.`
             );
             return;
           }
@@ -714,7 +827,9 @@ export default function LaboratorioIAView({
         } else if (typeof valor === 'number' && Number.isFinite(valor)) {
           numericosPrueba[campo.nombre] = String(valor);
         } else {
-          setErrorFormulario(`Valor numérico inválido en test_vectors[0] para "${campo.nombre}".`);
+          setErrorFormulario(
+            `Valor numérico inválido en el caso de referencia para "${campo.etiquetaEs}".`
+          );
           return;
         }
       }
@@ -789,7 +904,7 @@ export default function LaboratorioIAView({
           const idx = campo.categorias.findIndex((cat) => Object.is(cat, valor));
           if (idx === -1) {
             setErrorFormulario(
-              `El valor extraído en "${campo.nombre}" no pertenece al catálogo del paquete.`
+              `El valor extraído en "${campo.etiquetaEs}" no pertenece al catálogo del paquete.`
             );
             return;
           }
@@ -801,7 +916,7 @@ export default function LaboratorioIAView({
         } else if (typeof valor === 'number' && Number.isFinite(valor)) {
           numericosPdf[campo.nombre] = String(valor);
         } else {
-          setErrorFormulario(`El valor numérico extraído en "${campo.nombre}" no es válido.`);
+          setErrorFormulario(`El valor numérico extraído en "${campo.etiquetaEs}" no es válido.`);
           return;
         }
       }
@@ -843,7 +958,7 @@ export default function LaboratorioIAView({
           } else {
             const idx = Number(indiceStr);
             if (!Number.isInteger(idx) || idx < 0 || idx >= campo.categorias.length) {
-              throw new Error(`Selección inválida en el campo categórico "${campo.nombre}".`);
+              throw new Error(`Selección inválida en el parámetro "${campo.etiquetaEs}".`);
             }
             valorFinal = campo.categorias[idx];
           }
@@ -854,7 +969,7 @@ export default function LaboratorioIAView({
           } else {
             const numero = Number(raw);
             if (!Number.isFinite(numero)) {
-              throw new Error(`Valor numérico inválido en "${campo.nombre}".`);
+              throw new Error(`Valor numérico inválido en "${campo.etiquetaEs}".`);
             }
             valorFinal = numero;
           }
@@ -876,7 +991,7 @@ export default function LaboratorioIAView({
       if (camposIngresados === 0) {
         setResultadoExperimental(null);
         setErrorFormulario(
-          'No se puede calcular cuando las 26 variables están vacías (null). Revise los datos de un PDF, cargue el caso de prueba técnica o ingrese al menos una variable.'
+          'No se puede calcular cuando las 26 variables están vacías (sin dato). Revise los datos de un PDF, cargue el caso de prueba técnica o ingrese al menos una variable.'
         );
         return;
       }
@@ -945,10 +1060,12 @@ export default function LaboratorioIAView({
             ? 'test_vector'
             : 'manual';
 
-      const resp = await fetch('/api/gemini/interpretar-experimento', {
+      const resp = await fetch('/api/ia/interpretar-experimento', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          proveedor: proveedorActual.id,
+          modeloOpcional: modeloIAPersonalizado.trim() || undefined,
           puntaje: resultadoExperimental.puntaje,
           umbralReferencia: UMBRAL_EXPERIMENTAL_DEFAULT,
           camposIngresados: resultadoExperimental.camposIngresados,
@@ -963,22 +1080,28 @@ export default function LaboratorioIAView({
 
       const payload = (await resp.json().catch(() => null)) as {
         explicacion?: string;
+        proveedor?: string;
+        modelo?: string;
         error?: string;
       } | null;
 
       if (!resp.ok || !payload?.explicacion) {
         throw new Error(
           payload?.error ||
-            `No se pudo obtener respuesta de Gemini (HTTP ${resp.status}).`
+            `No se pudo obtener respuesta de ${proveedorActual.nombre} (código ${resp.status}).`
         );
       }
 
-      setExplicacionGemini(payload.explicacion);
+      setExplicacionGemini({
+        proveedor: payload.proveedor || proveedorActual.nombre,
+        modelo: payload.modelo || modeloIAPersonalizado.trim() || proveedorActual.modeloPorDefecto,
+        texto: payload.explicacion,
+      });
     } catch (err) {
       setErrorExplicacionGemini(
         err instanceof Error
           ? err.message
-          : 'No se pudo consultar el servicio de explicación con Gemini.'
+          : `No se pudo consultar el proveedor ${proveedorActual.nombre}.`
       );
     } finally {
       setCargandoExplicacionGemini(false);
@@ -1106,7 +1229,7 @@ export default function LaboratorioIAView({
       setMensajeGuardadoIA(
         expedienteActivo.es_demo_ficticio
           ? 'Demo actualizada en memoria como Fuera de alcance (sin puntuar).'
-          : 'Expediente registrado como Fuera de alcance en historial_estados (sin puntuar).'
+          : 'Expediente registrado como Fuera de alcance en el historial del expediente (sin puntuar).'
       );
     } finally {
       setGuardandoEvaluacionIA(false);
@@ -1205,7 +1328,7 @@ export default function LaboratorioIAView({
       setMensajeGuardadoIA(
         expedienteActivo.es_demo_ficticio
           ? 'Evaluación IA de demostración completada en memoria (sin escritura en Supabase).'
-          : 'Evaluación IA guardada correctamente en historial_estados (sin modificar el estado del trámite).'
+          : 'Evaluación IA guardada correctamente en el historial del expediente (sin modificar el estado del trámite).'
       );
     } finally {
       setGuardandoEvaluacionIA(false);
@@ -1267,10 +1390,10 @@ export default function LaboratorioIAView({
           <div className="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex items-center gap-2.5 text-amber-200 font-medium">
               <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" aria-hidden="true" />
-              <span>{mensajeBannerEducativo}.</span>
+              <span>Advertencia educativa: {mensajeBannerEducativo}.</span>
             </div>
             <span className="text-xs font-mono tabular-nums text-amber-300/90">
-              Resultados Colab + motor local · La verificación técnica no es validación clínica
+              Resultados académicos + motor local · La verificación técnica no constituye validación clínica
             </span>
           </div>
         </div>
@@ -1295,7 +1418,7 @@ export default function LaboratorioIAView({
               <span>
                 {expedienteActivo
                   ? `Revisión de expediente ${expedienteActivo.id_registro}`
-                  : 'Resultados históricos de Colab y motor local'}
+                  : 'Resultados históricos del estudio y motor local'}
               </span>
             </div>
             <h2 className="text-2xl sm:text-3xl font-bold tracking-tight text-[#F3F4F6]">
@@ -1303,8 +1426,8 @@ export default function LaboratorioIAView({
             </h2>
             <p className="text-sm text-[#9CA3AF] leading-relaxed">
               {expedienteActivo
-                ? 'Modo de revisión asistida en navegador sobre documentos PDF relevantes del expediente seleccionado. Requiere verificación humana de las 26 variables y confirmación de alcance por QF/Administrador.'
-                : `${EXPERIMENTO_RCHOP.subtitulo}. Presentación fiel de los registros históricos evaluados en Colab (archivo CSV) y ejecución local del paquete convertido únicamente para casos ficticios, sin consultas a historias clínicas ni a Supabase.`}
+                ? 'Modo de revisión asistida en el navegador sobre documentos PDF relevantes del expediente seleccionado. Requiere verificación humana de los 26 parámetros y confirmación de alcance por Químico Farmacéutico o Administrador.'
+                : `${EXPERIMENTO_RCHOP.subtitulo}. Presentación fiel de los registros históricos evaluados en el cuaderno experimental (archivo de datos) y ejecución local únicamente para casos ficticios, sin consultas a historias clínicas reales.`}
             </p>
           </div>
 
@@ -1322,7 +1445,7 @@ export default function LaboratorioIAView({
             )}
             <div className="flex items-center gap-2 text-xs font-mono tabular-nums text-[#9CA3AF] bg-[#131B2E] border border-[#1F2937] rounded-lg px-3.5 py-2">
               <Database className="w-4 h-4 text-[#3B82F6]" aria-hidden="true" />
-              <span>Historial Colab: CSV (714 filas)</span>
+              <span>Cohorte histórica de referencia: 714 filas</span>
             </div>
           </div>
         </section>
@@ -1479,12 +1602,12 @@ export default function LaboratorioIAView({
             {Object.keys(candidatosActivos).length > 0 && (
               <div className="bg-amber-950/30 border border-amber-500/35 rounded-lg px-4 py-2.5 text-xs text-amber-200 space-y-1">
                 <div>
-                  <strong>Candidatos extraídos para revisión QF ({Object.keys(candidatosActivos).length}):</strong>{' '}
+                  <strong>Candidatos extraídos para revisión farmacéutica ({Object.keys(candidatosActivos).length}):</strong>{' '}
                   se extrajeron desde narrativa clínica, tablas PDF, etiquetas directas o derivación verificable usando codificaciones y unidades documentadas en{' '}
                   <code className="font-mono text-amber-100">{DATA_DICTIONARY_MENDELEY_REF}</code>.
                 </div>
                 <p className="text-[11px] text-amber-200/85">
-                  Cada candidato conserva documento, página, fragmento fuente y conversiones aplicadas. La referencia del diccionario documenta codificaciones de origen y no sustituye la verificación humana QF ni constituye validación clínica.
+                  Cada candidato conserva documento, página, fragmento fuente y conversiones aplicadas. La referencia del diccionario documenta codificaciones de origen y no sustituye la verificación humana del Químico Farmacéutico ni constituye validación clínica.
                 </p>
               </div>
             )}
@@ -1503,12 +1626,14 @@ export default function LaboratorioIAView({
               >
                 <p>
                   <strong>
-                    Variables faltantes sin dato ({nombresFaltantesFormulario.length}/26):
+                    Parámetros faltantes sin dato ({nombresFaltantesFormulario.length}/26):
                   </strong>{' '}
-                  no se sustituyen por 0, «no» ni medianas.
+                  no se sustituyen automáticamente por 0, «no» ni medianas.
                 </p>
-                <p className="font-mono text-[11px] text-orange-100/90 break-words">
-                  {nombresFaltantesFormulario.join(', ')}
+                <p className="text-[11px] text-orange-100/90 break-words">
+                  {nombresFaltantesFormulario
+                    .map((n) => obtenerDescripcionParametroEs(n).etiquetaEs)
+                    .join(' · ')}
                 </p>
               </div>
             )}
@@ -1518,10 +1643,10 @@ export default function LaboratorioIAView({
         {/* Subtítulo explícito de separación histórica */}
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#9CA3AF]">
           <span className="font-semibold text-[#D1D5DB]">
-            Resultados históricos del experimento en Colab (cohorte CSV retrospectiva)
+            Resultados históricos del experimento académico (cohorte retrospectiva)
           </span>
           <span className="font-mono tabular-nums">
-            Métricas históricas independientes del ensayo de conversión numérica
+            Métricas históricas independientes de la comprobación numérica local
           </span>
         </div>
 
@@ -1530,7 +1655,7 @@ export default function LaboratorioIAView({
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             {/* KPI 1: Cohorte analizada */}
             <div className="bg-[#131B2E] border border-[#1F2937] rounded-xl p-5 space-y-2">
-              <p className="text-xs font-medium text-[#9CA3AF]">Cohorte analizada (CSV)</p>
+              <p className="text-xs font-medium text-[#9CA3AF]">Cohorte analizada (datos base)</p>
               <div className="flex items-baseline gap-2">
                 <span className="text-3xl font-bold font-mono tabular-nums text-[#F3F4F6]">
                   {EXPERIMENTO_RCHOP.cohorte.totalPacientes}
@@ -1601,7 +1726,7 @@ export default function LaboratorioIAView({
                   Discrepancia documentada en la cantidad de casos positivos
                 </h3>
                 <p className="text-sm text-[#D1D5DB] leading-relaxed">
-                  El archivo CSV analizado contiene{' '}
+                  El archivo de datos analizado contiene{' '}
                   <strong className="font-mono tabular-nums text-amber-300">29 positivos</strong>{' '}
                   sobre 714 pacientes analizados (prevalencia real de{' '}
                   <span className="font-mono tabular-nums">4,06 %</span>), mientras que la
@@ -1613,7 +1738,7 @@ export default function LaboratorioIAView({
 
             <div className="grid grid-cols-2 gap-3 sm:min-w-[270px] shrink-0">
               <div className="bg-[#0B1120] border border-[#1F2937] rounded-lg px-3.5 py-2.5">
-                <span className="block text-[11px] text-[#9CA3AF]">Positivos en el CSV</span>
+                <span className="block text-[11px] text-[#9CA3AF]">Positivos en la tabla</span>
                 <span className="text-xl font-bold font-mono tabular-nums text-[#22D3EE]">
                   29
                 </span>
@@ -1637,8 +1762,8 @@ export default function LaboratorioIAView({
             <Info className="w-4 h-4 text-[#3B82F6] shrink-0 mt-0.5" aria-hidden="true" />
             <span>
               Todas las métricas mostradas en este módulo (prueba de 143 pacientes con 6 positivos,
-              sensibilidad 33,33 %, precisión 33,33 % y AP 35,26 %) provienen exclusivamente del
-              archivo CSV real con 29 casos positivos.
+              sensibilidad 33,33 %, precisión 33,33 % y AP 35,26 %) provienen exclusivamente de la
+              tabla de datos real con 29 casos positivos.
             </span>
           </div>
         </section>
@@ -2063,9 +2188,9 @@ export default function LaboratorioIAView({
                     Demostración desde PDF ficticio
                   </span>
                   <span aria-hidden="true">·</span>
-                  <span>Extracción real en navegador (pdfjs-dist)</span>
+                  <span>Extracción local de texto en el navegador</span>
                   <span aria-hidden="true">·</span>
-                  <span>Sin Gemini, Supabase ni guardado de archivos</span>
+                  <span>Sin envío de archivos ni guardado en base de datos</span>
                 </div>
                 <h4 className="text-base font-bold text-[#F3F4F6]">
                   Demostración desde PDF ficticio
@@ -2073,7 +2198,7 @@ export default function LaboratorioIAView({
                 <p className="text-xs text-[#9CA3AF] leading-relaxed">
                   Flujo local: descargue el PDF ficticio de demostración (caso sintético sin
                   significado clínico) y vuelva a seleccionarlo para extraer texto real de todas sus
-                  páginas, revisar las 26 variables y trasladarlas al formulario antes de calcular.
+                  páginas, revisar los 26 parámetros y trasladarlos al formulario antes de calcular.
                 </p>
               </div>
 
@@ -2111,10 +2236,10 @@ export default function LaboratorioIAView({
               </div>
             </div>
 
-            {/* Pasos y estado del flujo PDF -> 26 variables -> revisión -> cálculo */}
+            {/* Pasos y estado del flujo PDF -> 26 parámetros -> revisión -> cálculo */}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs">
               <div className="bg-[#131B2E] border border-[#1F2937] rounded-lg px-3 py-2 space-y-0.5">
-                <span className="block text-[11px] text-[#9CA3AF]">1. Lectura PDF (pdfjs-dist)</span>
+                <span className="block text-[11px] text-[#9CA3AF]">1. Lectura local del PDF</span>
                 <span className="block font-semibold text-[#F3F4F6] truncate">
                   {leyendoPdf
                     ? 'Leyendo páginas...'
@@ -2124,12 +2249,12 @@ export default function LaboratorioIAView({
                 </span>
               </div>
               <div className="bg-[#131B2E] border border-[#1F2937] rounded-lg px-3 py-2 space-y-0.5">
-                <span className="block text-[11px] text-[#9CA3AF]">2. Extracción (26 variables)</span>
+                <span className="block text-[11px] text-[#9CA3AF]">2. Extracción (26 parámetros)</span>
                 <span className="block font-semibold font-mono tabular-nums text-[#22D3EE]">
                   {extraccionPdf
                     ? extraccionPdf.textoDetectado
                       ? `${extraccionPdf.noNulasCount}/26 con valor · ${extraccionPdf.candidatosCount} para revisar · ${extraccionPdf.faltantesCount} faltantes`
-                      : 'Sin texto (requiere OCR)'
+                      : 'Sin texto (requiere reconocimiento óptico OCR)'
                     : 'Pendiente'}
                 </span>
               </div>
@@ -2152,7 +2277,7 @@ export default function LaboratorioIAView({
                 </span>
               </div>
               <div className="bg-[#131B2E] border border-[#1F2937] rounded-lg px-3 py-2 space-y-0.5">
-                <span className="block text-[11px] text-[#9CA3AF]">4. Inferencia local</span>
+                <span className="block text-[11px] text-[#9CA3AF]">4. Cálculo local</span>
                 <span className="block font-semibold text-[#F3F4F6]">
                   {resultadoExperimental && origenFormulario.tipo === 'pdf'
                     ? 'Puntaje calculado manualmente'
@@ -2178,7 +2303,7 @@ export default function LaboratorioIAView({
               </div>
             )}
 
-            {/* Avisos de validación, conflictos o faltantes y tabla de 26 variables */}
+            {/* Avisos de validación, conflictos o faltantes y tabla de 26 parámetros */}
             {extraccionPdf && extraccionPdf.textoDetectado && (
               <div className="space-y-3">
                 {(extraccionPdf.conflictosCount > 0 || extraccionPdf.invalidasCount > 0) && (
@@ -2199,8 +2324,8 @@ export default function LaboratorioIAView({
                       valores con tipo o categoría inválida.
                     </p>
                     <p>
-                      Corrija el PDF antes de continuar: no se permite usar datos con conflictos o
-                      categorías fuera del paquete.
+                      Corrija el documento PDF antes de continuar: no se permite usar datos con conflictos o
+                      categorías fuera del catálogo del modelo.
                     </p>
                   </div>
                 )}
@@ -2212,8 +2337,8 @@ export default function LaboratorioIAView({
                       role="alert"
                       className="bg-amber-950/30 border border-amber-500/40 rounded-lg px-4 py-3 text-xs text-amber-200"
                     >
-                      No se encontró ninguna variable válida con valor no nulo en el PDF (las 26
-                      variables permanecen vacías como <code className="font-mono">null</code>).
+                      No se encontró ningún parámetro con valor en el PDF (los 26 parámetros
+                      permanecen vacíos sin dato).
                     </div>
                   )}
 
@@ -2228,23 +2353,22 @@ export default function LaboratorioIAView({
                       aria-hidden="true"
                     />
                     <span>
-                      <strong>Aviso de faltantes:</strong>{' '}
+                      <strong>Advertencia de parámetros faltantes:</strong>{' '}
                       <span className="font-mono tabular-nums">
                         {extraccionPdf.faltantesCount}
                       </span>{' '}
-                      de 26 variables no aparecen en el PDF y se conservarán como{' '}
-                      <code className="font-mono text-[#22D3EE]">null</code> (sin sustituir por 0).
+                      de 26 parámetros no aparecen en el PDF y se conservarán vacíos (sin sustituir por 0).
                     </span>
                   </div>
                 )}
 
-                {/* Tabla de las 26 variables extraídas */}
+                {/* Tabla de los 26 parámetros extraídos */}
                 <div className="border border-[#1F2937] rounded-lg overflow-hidden">
                   <div className="max-h-72 overflow-y-auto">
                     <table className="w-full text-left border-collapse text-xs">
                       <thead className="sticky top-0 bg-[#131B2E] border-b border-[#1F2937] text-[#9CA3AF]">
                         <tr>
-                          <th className="py-2 px-3 font-semibold">Variable (26)</th>
+                          <th className="py-2 px-3 font-semibold">Parámetro del modelo (26)</th>
                           <th className="py-2 px-3 font-semibold">Valor extraído</th>
                           <th className="py-2 px-3 font-semibold whitespace-nowrap">Página</th>
                           <th className="py-2 px-3 font-semibold">Fragmento fuente</th>
@@ -2252,67 +2376,70 @@ export default function LaboratorioIAView({
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[#1F2937] bg-[#0B1120]">
-                        {extraccionPdf.filas.map((fila) => (
-                          <tr key={fila.nombre} className="align-top">
-                            <td className="py-2 px-3 font-mono text-[#F3F4F6]">
-                              <div>
-                                {fila.orden + 1}. {fila.nombre}
-                              </div>
-                              <div className="text-[10px] text-[#6B7280]">{fila.alias}</div>
-                            </td>
-                            <td className="py-2 px-3 font-mono tabular-nums">
-                              {fila.valor === null ? (
-                                <span className="text-[#6B7280]">null</span>
-                              ) : (
-                                <span className="text-[#22D3EE]">
-                                  {JSON.stringify(fila.valor)}{' '}
-                                  <span className="text-[10px] text-[#9CA3AF]">
-                                    ({typeof fila.valor === 'number' ? 'número' : 'texto'})
+                        {extraccionPdf.filas.map((fila) => {
+                          const descFila = obtenerDescripcionParametroEs(fila.nombre);
+                          return (
+                            <tr key={fila.nombre} className="align-top">
+                              <td className="py-2 px-3 text-[#F3F4F6]">
+                                <div className="font-semibold">
+                                  {fila.orden + 1}. {descFila.etiquetaEs}
+                                </div>
+                                <div className="text-[10px] text-[#9CA3AF]">{descFila.unidadEs}</div>
+                              </td>
+                              <td className="py-2 px-3 font-mono tabular-nums">
+                                {fila.valor === null ? (
+                                  <span className="text-[#6B7280]">Sin dato (vacío)</span>
+                                ) : (
+                                  <span className="text-[#22D3EE]">
+                                    {traducirValorParametroEs(fila.nombre, fila.valor)}{' '}
+                                    <span className="text-[10px] text-[#9CA3AF]">
+                                      ({typeof fila.valor === 'number' ? 'número' : 'texto'})
+                                    </span>
                                   </span>
-                                </span>
-                              )}
-                            </td>
-                            <td className="py-2 px-3 font-mono tabular-nums text-[#9CA3AF] whitespace-nowrap">
-                              {fila.pagina !== null ? `Pág. ${fila.pagina}` : '—'}
-                            </td>
-                            <td className="py-2 px-3 font-mono text-[11px] text-[#9CA3AF] max-w-xs break-words">
-                              {fila.fragmentoFuente ?? '—'}
-                              {fila.notaConversion && (
-                                <div className="text-cyan-300 mt-0.5">{fila.notaConversion}</div>
-                              )}
-                              {fila.codigoDiccionario && (
-                                <div className="text-[#9CA3AF] mt-0.5">{fila.codigoDiccionario}</div>
-                              )}
-                              {fila.motivoFaltante && (
-                                <div className="text-amber-300 mt-0.5">{fila.motivoFaltante}</div>
-                              )}
-                              {fila.detalleError && (
-                                <div className="text-red-300 mt-0.5">{fila.detalleError}</div>
-                              )}
-                            </td>
-                            <td className="py-2 px-3 whitespace-nowrap">
-                              {fila.estado === 'extraido' && (
-                                <span className="text-emerald-300 font-semibold">Extraído</span>
-                              )}
-                              {fila.estado === 'candidato_revisar' && (
-                                <span className="text-amber-300 font-semibold">
-                                  Candidato (revisar)
-                                </span>
-                              )}
-                              {fila.estado === 'faltante' && (
-                                <span className="text-amber-300 font-semibold">
-                                  Faltante (null)
-                                </span>
-                              )}
-                              {fila.estado === 'conflicto' && (
-                                <span className="text-red-300 font-semibold">Conflicto</span>
-                              )}
-                              {fila.estado === 'invalido' && (
-                                <span className="text-red-300 font-semibold">Inválido</span>
-                              )}
-                            </td>
-                          </tr>
-                        ))}
+                                )}
+                              </td>
+                              <td className="py-2 px-3 font-mono tabular-nums text-[#9CA3AF] whitespace-nowrap">
+                                {fila.pagina !== null ? `Pág. ${fila.pagina}` : '—'}
+                              </td>
+                              <td className="py-2 px-3 text-[11px] text-[#9CA3AF] max-w-xs break-words">
+                                {fila.fragmentoFuente ?? '—'}
+                                {fila.notaConversion && (
+                                  <div className="text-cyan-300 mt-0.5">{fila.notaConversion}</div>
+                                )}
+                                {fila.codigoDiccionario && (
+                                  <div className="text-[#9CA3AF] mt-0.5">{fila.codigoDiccionario}</div>
+                                )}
+                                {fila.motivoFaltante && (
+                                  <div className="text-amber-300 mt-0.5">{fila.motivoFaltante}</div>
+                                )}
+                                {fila.detalleError && (
+                                  <div className="text-red-300 mt-0.5">{fila.detalleError}</div>
+                                )}
+                              </td>
+                              <td className="py-2 px-3 whitespace-nowrap">
+                                {fila.estado === 'extraido' && (
+                                  <span className="text-emerald-300 font-semibold">Extraído</span>
+                                )}
+                                {fila.estado === 'candidato_revisar' && (
+                                  <span className="text-amber-300 font-semibold">
+                                    Candidato (revisar)
+                                  </span>
+                                )}
+                                {fila.estado === 'faltante' && (
+                                  <span className="text-amber-300 font-semibold">
+                                    Faltante (vacío)
+                                  </span>
+                                )}
+                                {fila.estado === 'conflicto' && (
+                                  <span className="text-red-300 font-semibold">Conflicto</span>
+                                )}
+                                {fila.estado === 'invalido' && (
+                                  <span className="text-red-300 font-semibold">Inválido</span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
@@ -2321,7 +2448,7 @@ export default function LaboratorioIAView({
                 {/* Acción obligatoria de revisión manual antes de pasar al formulario */}
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
                   <p className="text-xs text-[#9CA3AF]">
-                    La carga del PDF no ejecuta inferencia automática. Revise la tabla y traslade los
+                    La carga del PDF no ejecuta el cálculo automáticamente. Revise la tabla y traslade los
                     valores al formulario para editarlos o calcular.
                   </p>
                   <button
@@ -2340,7 +2467,7 @@ export default function LaboratorioIAView({
           </div>
           )}
 
-          {/* Formulario de 26 campos (revisión QF de expediente o casos ficticios) */}
+          {/* Formulario de 26 parámetros (revisión QF de expediente o casos ficticios) */}
           <form
             onSubmit={(e) => {
               if (expedienteActivo) {
@@ -2359,16 +2486,14 @@ export default function LaboratorioIAView({
                     <strong className="text-[#D1D5DB]">
                       Revisión de expediente ({expedienteActivo.id_registro}):
                     </strong>{' '}
-                    las 26 variables deben quedar completas (sin sustituir faltantes por 0 ni "no") y
-                    validadas junto con el alcance por QF/Administrador antes de puntuar.
+                    los 26 parámetros deben quedar completos (sin sustituir faltantes por 0 ni «no») y
+                    validados junto con el alcance por Químico Farmacéutico o Administrador antes de calcular.
                   </>
                 ) : (
                   <>
                     <strong className="text-[#D1D5DB]">Uso exclusivo con casos ficticios:</strong>{' '}
-                    campos definidos exactamente según{' '}
-                    <code className="font-mono text-[#D1D5DB]">input_columns</code> (26 variables).
-                    Los campos vacíos se envían como{' '}
-                    <code className="font-mono text-[#22D3EE]">null</code> sin sustituirse por{' '}
+                    los 26 parámetros exactos del modelo. Los campos vacíos se envían sin dato
+                    al motor local sin sustituirse por{' '}
                     <code className="font-mono text-[#D1D5DB]">0</code>.
                   </>
                 )}
@@ -2393,7 +2518,7 @@ export default function LaboratorioIAView({
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#131B2E] hover:bg-[#1F2937] disabled:opacity-40 disabled:cursor-not-allowed border border-[#1F2937] text-xs font-semibold text-[#D1D5DB] transition whitespace-nowrap"
                   >
                     <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
-                    Limpiar campos (null)
+                    Limpiar campos (vacío)
                   </button>
                 </div>
               )}
@@ -2409,9 +2534,8 @@ export default function LaboratorioIAView({
                   <FlaskConical className="w-4 h-4 text-[#22D3EE] shrink-0" aria-hidden="true" />
                   <span>
                     <strong className="text-[#22D3EE]">Ejemplo sintético cargado</strong>{' '}
-                    (<code className="font-mono text-[#F3F4F6]">test_vectors[0].input</code>), sin
-                    significado clínico. Pulse «Calcular puntaje experimental» para evaluarlo desde
-                    el formulario.
+                    (caso de referencia técnica n.º 1), sin significado clínico. Pulse «Calcular puntaje
+                    experimental» para evaluarlo desde el formulario.
                   </span>
                 </div>
               </div>
@@ -2431,8 +2555,8 @@ export default function LaboratorioIAView({
 
             {!formularioHabilitado ? (
               <div className="bg-[#0B1120]/70 border border-[#1F2937] rounded-xl p-6 text-center text-xs text-[#9CA3AF]">
-                El formulario de 26 campos permanece deshabilitado mientras no se aprueben las 101
-                pruebas de <code className="font-mono text-[#D1D5DB]">verificarPaquete</code>.
+                El formulario de 26 parámetros permanece deshabilitado mientras no se aprueben las 101
+                pruebas de verificación del paquete.
               </div>
             ) : (
               <fieldset
@@ -2463,14 +2587,20 @@ export default function LaboratorioIAView({
                         }`}
                       >
                         <div className="flex items-start justify-between gap-2">
-                          <label
-                            htmlFor={inputId}
-                            className="text-xs font-semibold text-[#F3F4F6] font-mono break-all leading-snug"
-                          >
-                            {campo.orden + 1}. {campo.nombre}
-                          </label>
-                          <span className="text-[10px] font-mono text-[#6B7280] shrink-0">
-                            {campo.esCategorico ? `select (${campo.tipoDato})` : campo.tipoDato}
+                          <div className="space-y-0.5 min-w-0">
+                            <label
+                              htmlFor={inputId}
+                              title={campo.ayudaEs}
+                              className="block text-xs font-semibold text-[#F3F4F6] leading-snug"
+                            >
+                              {campo.orden + 1}. {campo.etiquetaEs}
+                            </label>
+                            <span className="block text-[10.5px] text-[#9CA3AF]">
+                              {campo.unidadEs}
+                            </span>
+                          </div>
+                          <span className="text-[10px] text-[#6B7280] shrink-0">
+                            {campo.esCategorico ? `lista (${campo.tipoDato})` : campo.tipoDato}
                           </span>
                         </div>
 
@@ -2486,12 +2616,12 @@ export default function LaboratorioIAView({
                                 [campo.nombre]: valor,
                               }));
                             }}
-                            className="w-full rounded-lg bg-[#131B2E] border border-[#1F2937] focus:border-[#22D3EE] focus:outline-none px-3 py-2 text-xs text-[#F3F4F6] font-mono"
+                            className="w-full rounded-lg bg-[#131B2E] border border-[#1F2937] focus:border-[#22D3EE] focus:outline-none px-3 py-2 text-xs text-[#F3F4F6]"
                           >
-                            <option value="">Vacío (null)</option>
+                            <option value="">Sin dato (vacío)</option>
                             {campo.categorias.map((cat, idx) => (
                               <option key={`${campo.nombre}-${idx}`} value={String(idx)}>
-                                {formatearValorJSON(cat)}
+                                {formatearValorJSON(cat, campo.nombre)}
                               </option>
                             ))}
                           </select>
@@ -2500,7 +2630,7 @@ export default function LaboratorioIAView({
                             id={inputId}
                             type="number"
                             step="any"
-                            placeholder="Vacío (null)"
+                            placeholder="Sin dato (vacío)"
                             value={borradoresNumericos[campo.nombre] ?? ''}
                             onChange={(e) => {
                               const valor = e.target.value;
@@ -2530,7 +2660,7 @@ export default function LaboratorioIAView({
                                       className="font-mono truncate"
                                       title={`${ft.fragmento}${ft.notaConversion ? ` · ${ft.notaConversion}` : ''}`}
                                     >
-                                      {JSON.stringify(ft.valor)} · {ft.nombre_archivo} (pág. {ft.pagina})
+                                      {ft.valor === null ? 'Sin dato' : traducirValorParametroEs(campo.nombre, ft.valor)} · {ft.nombre_archivo} (pág. {ft.pagina})
                                       {ft.unidadOriginal ? ` [${ft.unidadOriginal}]` : ''}
                                     </span>
                                     {puedeEvaluarQF && ft.valor !== null && (
@@ -2587,7 +2717,7 @@ export default function LaboratorioIAView({
                                 <p className="truncate" title={proc.nombre_archivo}>
                                   Fuente:{' '}
                                   {proc.categoria === 'manual'
-                                    ? 'Edición QF'
+                                    ? 'Edición manual (Químico Farmacéutico)'
                                     : proc.categoria === 'revision_previa'
                                       ? 'Revisión guardada'
                                       : ETIQUETAS_CATEGORIA_IA[proc.categoria]}{' '}
@@ -2603,7 +2733,7 @@ export default function LaboratorioIAView({
                                 {filaExtraccionPorNombre[campo.nombre].motivoFaltante}
                               </p>
                             ) : (
-                              <p className="text-[#6B7280]">Sin dato extraído (null)</p>
+                              <p className="text-[#6B7280]">Sin dato extraído (vacío)</p>
                             )}
                           </div>
                         )}
@@ -2627,7 +2757,7 @@ export default function LaboratorioIAView({
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-[#1F2937] pb-3">
                       <div>
                         <h4 className="text-sm font-bold text-[#F3F4F6]">
-                          Confirmación obligatoria de alcance y datos (QF / Administrador)
+                          Confirmación obligatoria de alcance y datos (Químico Farmacéutico / Administrador)
                         </h4>
                         <p className="text-xs text-[#9CA3AF]">
                           Completitud: <strong className="font-mono text-[#22D3EE]">{26 - faltantesEnFormularioCount}/26</strong> variables · Conflictos sin resolver: <strong className="font-mono">{Object.keys(conflictosActivos).length}</strong>
@@ -2807,7 +2937,7 @@ export default function LaboratorioIAView({
 
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
                       <p className="text-xs text-[#9CA3AF]">
-                        Solo se calcula y guarda tras confirmar las 26 variables completas, 0 conflictos, 4 criterios de alcance en Sí y confirmación QF. No recomienda tratamientos ni aprueba fórmulas automáticamente.
+                        Solo se calcula y guarda tras confirmar las 26 variables completas, 0 conflictos, 4 criterios de alcance en Sí y confirmación del Químico Farmacéutico. No recomienda tratamientos ni aprueba fórmulas automáticamente.
                       </p>
                       <button
                         id="ai-lab-qf-confirm-score-btn"
@@ -2839,8 +2969,8 @@ export default function LaboratorioIAView({
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
                     <p className="text-xs text-[#9CA3AF]">
                       {todasLas26VariablesVacias
-                        ? 'Las 26 variables están vacías (null): revise un PDF, cargue la prueba técnica o ingrese al menos un campo antes de calcular.'
-                        : 'Al calcular, se ejecuta únicamente puntuar sobre los valores revisados en su navegador sin guardar documentos ni consultar pacientes.'}
+                        ? 'Los 26 parámetros están vacíos: revise un PDF, cargue la prueba técnica o ingrese al menos un campo antes de calcular.'
+                        : 'Al calcular, se ejecuta el cálculo local sobre los valores revisados en su navegador sin guardar documentos ni consultar pacientes.'}
                     </p>
                     <button
                       id="ai-lab-score-btn"
@@ -2965,7 +3095,7 @@ export default function LaboratorioIAView({
                     </div>
                     <div className="bg-[#131B2E] border border-[#1F2937] rounded-lg p-3 space-y-1">
                       <span className="block text-[11px] text-[#9CA3AF]">
-                        Referencia (test_vectors[0].keras_score)
+                        Puntaje de referencia técnica del modelo
                       </span>
                       <span className="block text-sm font-bold font-mono tabular-nums text-[#22D3EE] break-all">
                         {String(resultadoExperimental.verificacionPdf.referencia)}
@@ -2983,7 +3113,7 @@ export default function LaboratorioIAView({
                 </div>
               )}
 
-              {/* Comparación cuando se calcula exactamente el caso de prueba técnica (test_vectors[0]) */}
+              {/* Comparación cuando se calcula exactamente el caso de prueba técnica */}
               {resultadoExperimental.comparacionPruebaTecnica && (
                 <div
                   id="ai-lab-test-case-comparison"
@@ -2992,7 +3122,7 @@ export default function LaboratorioIAView({
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="space-y-0.5">
                       <p className="text-xs font-bold text-[#F3F4F6]">
-                        Verificación con caso de prueba técnica (test_vectors[0])
+                        Verificación con caso de prueba técnica (vector de referencia n.º 1)
                       </p>
                       <p className="text-xs text-[#9CA3AF]">
                         Ejemplo sintético de comprobación matemática, sin significado clínico.
@@ -3020,7 +3150,7 @@ export default function LaboratorioIAView({
                     </div>
                     <div className="bg-[#131B2E] border border-[#1F2937] rounded-lg p-3 space-y-1">
                       <span className="block text-[11px] text-[#9CA3AF]">
-                        Puntaje de referencia (test_vectors[0].keras_score)
+                        Puntaje de referencia técnica del modelo
                       </span>
                       <span className="block text-sm font-bold font-mono tabular-nums text-[#22D3EE] break-all">
                         {String(resultadoExperimental.comparacionPruebaTecnica.referencia)}
@@ -3054,7 +3184,7 @@ export default function LaboratorioIAView({
                     <div className="flex items-start gap-2 text-xs text-amber-200">
                       <Info className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" aria-hidden="true" />
                       <span>
-                        <strong>Hubo imputación:</strong>{' '}
+                        <strong>Hubo imputación automática:</strong>{' '}
                         <span className="font-mono tabular-nums">
                           {resultadoExperimental.camposImputados.length}
                         </span>{' '}
@@ -3062,23 +3192,24 @@ export default function LaboratorioIAView({
                         <span className="font-mono tabular-nums">
                           {resultadoExperimental.totalCampos}
                         </span>{' '}
-                        campos fueron enviados como{' '}
-                        <code className="font-mono text-[#22D3EE]">null</code> y el motor los
-                        completó automáticamente con la mediana o moda del preprocesador.
+                        parámetros se enviaron sin dato y el motor los completó automáticamente con la mediana o moda del preprocesador.
                       </span>
                     </div>
                     <div className="flex flex-wrap gap-1.5 pt-1">
-                      {resultadoExperimental.camposImputados.map((imp) => (
-                        <span
-                          key={imp.nombre}
-                          className="text-[11px] font-mono bg-[#131B2E] border border-[#1F2937] text-[#9CA3AF] rounded px-2 py-1"
-                        >
-                          {imp.nombre} → {imp.tipoImputacion}:{' '}
-                          <span className="text-[#F3F4F6]">
-                            {formatearValorJSON(imp.valorAplicado)}
+                      {resultadoExperimental.camposImputados.map((imp) => {
+                        const descImp = obtenerDescripcionParametroEs(imp.nombre);
+                        return (
+                          <span
+                            key={imp.nombre}
+                            className="text-[11px] bg-[#131B2E] border border-[#1F2937] text-[#9CA3AF] rounded px-2 py-1"
+                          >
+                            {descImp.etiquetaEs} → {imp.tipoImputacion}:{' '}
+                            <span className="text-[#F3F4F6] font-semibold">
+                              {formatearValorJSON(imp.valorAplicado, imp.nombre)}
+                            </span>
                           </span>
-                        </span>
-                      ))}
+                        );
+                      })}
                     </div>
                   </>
                 ) : (
@@ -3089,17 +3220,17 @@ export default function LaboratorioIAView({
                       <span className="font-mono tabular-nums">
                         {resultadoExperimental.totalCampos}
                       </span>{' '}
-                      campos (0 valores <code className="font-mono">null</code>).
+                      parámetros (0 campos vacíos).
                     </span>
                   </div>
                 )}
               </div>
 
-              {/* Interpretación académica opcional con Gemini (exclusiva de simulación sintética sin PII) */}
+              {/* Interpretación académica opcional con proveedor seleccionado (exclusiva de simulación sintética sin PII) */}
               <div className="border-t border-[#1F2937] pt-3.5 space-y-2.5">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
                   <p className="text-xs text-[#9CA3AF]">
-                    Interpretación educativa sobre métricas sintéticas y efecto de la imputación (sin datos clínicos ni identificadores).
+                    Explicación educativa generada por el proveedor conectado ({proveedorActual.nombre}) únicamente sobre métricas sintéticas.
                   </p>
                   <button
                     id="ai-lab-gemini-explain-btn"
@@ -3114,8 +3245,8 @@ export default function LaboratorioIAView({
                       <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
                     )}
                     {cargandoExplicacionGemini
-                      ? 'Consultando a Gemini…'
-                      : 'Explicar resultado sintético con Gemini'}
+                      ? `Consultando a ${proveedorActual.nombre}…`
+                      : `Explicar resultado con ${proveedorActual.nombre}`}
                   </button>
                 </div>
 
@@ -3132,10 +3263,10 @@ export default function LaboratorioIAView({
                     className="bg-[#131B2E] border border-[#22D3EE]/30 rounded-lg p-3.5 space-y-1.5"
                   >
                     <p className="text-[11px] font-semibold text-[#22D3EE]">
-                      Explicación educativa generada con Gemini (solo datos sintéticos)
+                      Explicación educativa ({explicacionGemini.proveedor} · modelo {explicacionGemini.modelo} · solo datos sintéticos)
                     </p>
                     <p className="text-xs text-[#E5E7EB] whitespace-pre-line leading-relaxed">
-                      {explicacionGemini}
+                      {explicacionGemini.texto}
                     </p>
                   </div>
                 )}
@@ -3144,13 +3275,111 @@ export default function LaboratorioIAView({
           )}
         </section>
 
+        {/* Módulo de conexión multi-empresa de proveedores de IA (exclusivo de demostraciones sintéticas) */}
+        {!expedienteActivo && (
+          <section
+            id="ai-lab-providers-connector"
+            aria-label="Módulo de conexión con proveedores externos de inteligencia artificial"
+            className="bg-[#131B2E] border border-[#1F2937] rounded-xl p-5 sm:p-6 space-y-4"
+          >
+            <div className="flex flex-col md:flex-row md:items-start justify-between gap-3 border-b border-[#1F2937] pb-4">
+              <div className="space-y-1 max-w-3xl">
+                <div className="flex items-center gap-2 text-xs font-semibold text-[#22D3EE]">
+                  <Plug className="w-4 h-4" aria-hidden="true" />
+                  <span>Módulo de conexión con empresas de IA externa</span>
+                </div>
+                <h3 className="text-base sm:text-lg font-bold text-[#F3F4F6]">
+                  Conexión segura de claves API por proveedor (Google Gemini, OpenAI, Anthropic y otros)
+                </h3>
+                <p className="text-xs text-[#9CA3AF] leading-relaxed">
+                  Seleccione la empresa y el modelo con el que desea generar explicaciones educativas sobre simulaciones sintéticas. Las claves privadas se almacenan exclusivamente en el servidor mediante Configuración &gt; Secretos y nunca se ingresan ni exponen en el navegador. Los expedientes reales de pacientes jamás se envían a proveedores externos.
+                </p>
+              </div>
+              <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0B1120] border border-[#1F2937] text-[11px] text-[#9CA3AF] shrink-0 self-start">
+                <Server className="w-3.5 h-3.5 text-[#22D3EE]" aria-hidden="true" />
+                Solo entorno servidor
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="ai-provider-select"
+                  className="block text-xs font-semibold text-[#D1D5DB]"
+                >
+                  Empresa / proveedor de inteligencia artificial
+                </label>
+                <select
+                  id="ai-provider-select"
+                  value={proveedorIASeleccionado}
+                  onChange={(e) => {
+                    setProveedorIASeleccionado(e.target.value as ProveedorIAId);
+                    setModeloIAPersonalizado('');
+                    setExplicacionGemini(null);
+                    setErrorExplicacionGemini(null);
+                  }}
+                  className="w-full rounded-lg bg-[#0B1120] border border-[#1F2937] focus:border-[#22D3EE] focus:outline-none px-3 py-2 text-xs text-[#F3F4F6]"
+                >
+                  {proveedoresIA.map((prov) => (
+                    <option key={prov.id} value={prov.id}>
+                      {prov.nombre} ({prov.empresa})
+                    </option>
+                  ))}
+                </select>
+                <p className="text-[11px] text-[#9CA3AF]">{proveedorActual.descripcionEs}</p>
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="ai-provider-model-input"
+                  className="block text-xs font-semibold text-[#D1D5DB]"
+                >
+                  Identificador de modelo (opcional)
+                </label>
+                <input
+                  id="ai-provider-model-input"
+                  type="text"
+                  value={modeloIAPersonalizado}
+                  onChange={(e) => setModeloIAPersonalizado(e.target.value)}
+                  placeholder={`Predeterminado: ${proveedorActual.modeloPorDefecto}`}
+                  className="w-full rounded-lg bg-[#0B1120] border border-[#1F2937] focus:border-[#22D3EE] focus:outline-none px-3 py-2 text-xs text-[#F3F4F6] placeholder:text-[#6B7280]"
+                />
+                <p className="text-[11px] text-[#9CA3AF]">
+                  Si se deja vacío, el servidor utilizará el modelo predeterminado del proveedor.
+                </p>
+              </div>
+            </div>
+
+            <div className="bg-[#0B1120] border border-[#1F2937] rounded-lg p-3.5 text-xs text-[#D1D5DB] space-y-1.5">
+              <p className="font-semibold text-[#F3F4F6]">
+                Variables requeridas en el servidor para {proveedorActual.nombre}:
+              </p>
+              <p className="text-[#9CA3AF]">
+                Registre la clave secreta en <strong className="text-[#F3F4F6]">Configuración &gt; Secretos</strong> bajo el nombre{' '}
+                <code className="font-mono text-[#22D3EE]">{proveedorActual.variableSecreto}</code>
+                {proveedorActual.variablesOpcionales.length > 0 && (
+                  <>
+                    {' '}
+                    (variables opcionales de configuración:{' '}
+                    <code className="font-mono text-[#D1D5DB]">
+                      {proveedorActual.variablesOpcionales.join(', ')}
+                    </code>
+                    )
+                  </>
+                )}
+                .
+              </p>
+            </div>
+          </section>
+        )}
+
         {/* Nota metodológica de cierre */}
         <footer className="border-t border-[#1F2937] pt-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-[#9CA3AF]">
           <span>
-            {mensajeBannerEducativo}. La verificación técnica no es validación clínica.
+            Advertencia educativa: {mensajeBannerEducativo}. La verificación técnica no sustituye la validación clínica.
           </span>
           <span className="font-mono tabular-nums text-[#6B7280]">
-            Colab: 714 analizados · 29 positivos CSV · 143 prueba (6+)
+            Estudio histórico: 714 analizados · 29 positivos reales · 143 prueba (6 positivos)
           </span>
         </footer>
       </div>

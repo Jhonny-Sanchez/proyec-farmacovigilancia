@@ -25,6 +25,7 @@ import {
   construirLineasPdfDesdeVector,
   generarPdfDesdeLineasBytes,
 } from './pdfNeutropeniaParser';
+import { obtenerDescripcionParametroEs } from './modeloNeutropeniaEs';
 
 export const CATEGORIAS_IA_RELEVANTES: readonly CategoriaDocIA[] = [
   'historia_clinica',
@@ -61,9 +62,9 @@ export const CONFIG_ESTADO_IA: Record<EstadoEvaluacionIA, ConfigEstadoIABadge> =
     descripcion: 'Aún no se ha ejecutado extracción o revisión en Laboratorio IA.',
   },
   pendiente_revision: {
-    etiqueta: 'Pendiente revisión QF',
+    etiqueta: 'Pendiente revisión farmacéutica',
     badgeClass: 'bg-amber-500/15 border-amber-500/35 text-amber-300',
-    descripcion: 'Requiere revisión de datos y confirmación explícita de alcance por QF/Admin.',
+    descripcion: 'Requiere revisión de datos y confirmación explícita de alcance por Químico Farmacéutico o Administrador.',
   },
   datos_insuficientes: {
     etiqueta: 'Datos insuficientes',
@@ -427,6 +428,7 @@ export function validarPrecondicionesEvaluacionExpediente(
       continue;
     }
 
+    const descCol = obtenerDescripcionParametroEs(col);
     const catIdx = pp.categorical.indexOf(col);
     if (catIdx !== -1) {
       const cats = pp.categories[catIdx] ?? [];
@@ -434,7 +436,7 @@ export function validarPrecondicionesEvaluacionExpediente(
         return {
           ok: false,
           tipoBloqueo: 'invalido',
-          motivo: `Categoría inválida para "${col}".`,
+          motivo: `Categoría inválida para "${descCol.etiquetaEs}" (${col}).`,
         };
       }
       registroNormalizado[col] = val;
@@ -443,7 +445,7 @@ export function validarPrecondicionesEvaluacionExpediente(
         return {
           ok: false,
           tipoBloqueo: 'invalido',
-          motivo: `Valor numérico inválido para "${col}".`,
+          motivo: `Valor numérico inválido para "${descCol.etiquetaEs}" (${col}).`,
         };
       }
       registroNormalizado[col] = val;
@@ -451,10 +453,13 @@ export function validarPrecondicionesEvaluacionExpediente(
   }
 
   if (faltantes.length > 0) {
+    const listaFaltantesEs = faltantes
+      .map((col) => `${obtenerDescripcionParametroEs(col).etiquetaEs} (${col})`)
+      .join(', ');
     return {
       ok: false,
       tipoBloqueo: 'incompleto',
-      motivo: `Datos insuficientes: faltan ${faltantes.length} de ${input.paquete.input_columns.length} variables obligatorias (${faltantes.join(', ')}). No se sustituyen faltantes por 0 ni "no".`,
+      motivo: `Datos insuficientes: faltan ${faltantes.length} de ${input.paquete.input_columns.length} variables obligatorias (${listaFaltantesEs}). No se sustituyen faltantes por 0 ni "no".`,
     };
   }
 
